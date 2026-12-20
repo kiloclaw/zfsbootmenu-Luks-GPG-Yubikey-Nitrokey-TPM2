@@ -11,11 +11,18 @@
 //! The mounts are made in a mount namespace of the calling thread's own,
 //! whose mounts reach no other namespace and receive none (SB18), after
 //! the copies of ZFSBootMenu's mounts that pin a filesystem are detached
-//! from it (`copies`). Nothing is unmounted by a path: the thread goes
-//! back to ZFSBootMenu's namespace after the shell, and the chroot's
-//! namespace ends, with every mount in it whatever the shell did to its
-//! paths, once the last process in it ends. A process the shell leaves
-//! running keeps it, and the filesystem mounted.
+//! from it (`copies`). The chroot's `proc`, its probes and its shell run in
+//! a process ID namespace of their own, whose process 1 is ZFSBootMenu's
+//! (`zbm chroot-init`), in an empty root of its own. Nothing is unmounted
+//! by a path: after the shell, the process 1 is killed, which ends every
+//! process the shell left; the thread goes back to ZFSBootMenu's
+//! namespace; and the chroot's namespace ends, with every mount in it
+//! whatever the shell did to its paths.
+//!
+//! A read-only chroot, or a snapshot's, also gives up the capabilities
+//! that reach past its files ([`CapabilityPolicy::ReadOnly`]), and its
+//! `/proc/sys` and `sysfs` are read-only. A read/write chroot keeps every
+//! capability, to repair and install.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,13 +32,14 @@ use zbm_bootenv::{BootEnvError, Noise};
 use zbm_platform::console::{Console, Screen};
 use zbm_platform::interaction::{Interaction, PromptRequest, Subject};
 use zbm_platform::process::ChrootNamespace;
+use zbm_platform::process::PidSpace;
 use zbm_platform::{Context, Files, System};
 use zbm_pool::writable;
 use zbm_state::State;
 use zbm_tools::console::{ConsoleInteraction, colorize};
 use zbm_tools::mount::inside::InRoot;
 use zbm_tools::mount::{HostEfivars, Mount};
-use zbm_tools::programs::Chroot;
+use zbm_tools::programs::{self, CapabilityPolicy, Chroot};
 use zbm_types::{Answer, FilesystemName, Printable, RetryDelay};
 
 use crate::auth::{self, Authority};
@@ -56,9 +64,10 @@ pub enum ChrootError {
     /// person gave none, or a wrong one.
     #[error(transparent)]
     Key(#[from] BootEnvError),
-    /// The chroot's mount namespace could not be made. When the check
-    /// before the question fails, nothing was asked, imported or mounted.
-    #[error("unable to make a mount namespace for the chroot")]
+    /// The chroot's mount namespace, or its process ID namespace, could
+    /// not be made. When the check before the question fails, nothing was
+    /// asked, imported or mounted.
+    #[error("unable to make the namespaces of the chroot")]
     Namespace(#[source] io::Error),
     /// The filesystem could not be mounted.
     #[error("failed to mount {0}")]
@@ -72,14 +81,25 @@ pub enum ChrootError {
 }
 
 /// What a chroot holds until it is dropped, in the order dropped: the
-/// mount namespace its mounts are in, whose end moves the thread back to
-/// ZFSBootMenu's namespace, the mounts going with the namespace once no
-/// process is left in it; then the host's `efivarfs`, set back to
-/// read-only there. Every mount is left as soon as it is made: none is
-/// unmounted by its path.
+/// namespaces its mounts and its programs are in, whose end kills the
+/// process 1, and with it every process of the chroot, then moves the
+/// thread back to ZFSBootMenu's namespace, the mounts going with the
+/// namespace; then the host's `efivarfs`, set back to read-only there.
+/// Every mount is left as soon as it is made: none is unmounted by its
+/// path.
+///
+/// The process 1 also gets `SIGKILL` when the thread that started it
+/// ends: zfs-chroot's main thread, the local menu's front-end thread, or
+/// the thread that serves a menu over SSH. Each holds this until the
+/// chroot ends, and outlives it.
 struct Mounts<'a> {
-    /// The mount namespace of the chroot's mounts, which ends first.
+    /// The namespaces of the chroot's mounts and programs, which end
+    /// first.
     _namespace: Box<dyn ChrootNamespace + 'a>,
+    /// The process ID namespace of the chroot's programs.
+    pids: PidSpace,
+    /// The capabilities the chroot's programs keep.
+    policy: CapabilityPolicy,
     /// The host's `efivarfs`, in the chroot's mode until dropped, after
     /// the namespace ended.
     host: Option<HostEfivars<'a>>,
@@ -137,18 +157,19 @@ impl AsRef<Chroot> for Prepared<'_> {
 /// legacy `zfs-chroot`, asking on the console whether to import a
 /// read-only pool read/write and for a locked key, with the key hooks and
 /// the import policy of `settings`; then runs its shell
-/// through the shell's gate until it ends. The namespace of its mounts
-/// ends and the proof is forgotten after. The shell's exit status.
+/// through the shell's gate until it ends. The namespaces of its mounts
+/// and programs end and the proof is forgotten after. The shell's exit
+/// status.
 ///
 /// # Errors
 ///
 /// [`ChrootError::Refused`] without authority, and
-/// [`ChrootError::Namespace`] when the check that a mount namespace can be
+/// [`ChrootError::Namespace`] when the check that the namespaces can be
 /// made fails, both before anything is asked, imported or mounted; the
-/// other [`ChrootError`]s, and [`ChrootError::Namespace`] when the
+/// other [`ChrootError`]s, and [`ChrootError::Namespace`] when a
 /// namespace itself cannot be made after the question, when no shell
-/// started: the pool may be imported read/write then, and the namespace
-/// has ended.
+/// started: the pool may be imported read/write then, and the namespaces
+/// have ended.
 pub fn open(
     system: &System<'_>,
     state: &State<'_>,
@@ -166,14 +187,15 @@ pub fn open(
 
 /// Prepares a chroot of `fs` on the machine of `system`, whose ports
 /// `context` holds, in the order of the legacy `zfs-chroot`: a check that
-/// the calling thread can make a mount namespace; the question and the key
-/// ([`ask_and_unlock`]), asked on the console, never answered by a
-/// default, in ZFSBootMenu's own namespace, whose mounts a read/write
-/// import of the pool must see; a clear screen with the cursor on; the
-/// thread's own
-/// mount namespace, from which the copies that pin a filesystem are
-/// detached ([`copies::detach`]); the mounts there ([`mount`]); and the
-/// shell ([`find_shell`]).
+/// the calling thread can make a mount namespace and a process ID
+/// namespace; the question and the key ([`ask_and_unlock`]), asked on the
+/// console, never answered by a default, in ZFSBootMenu's own namespace,
+/// whose mounts a read/write import of the pool must see; a clear screen
+/// with the cursor on; the thread's own mount namespace, from which the
+/// copies that pin a filesystem are detached ([`copies::detach`]); the
+/// process ID namespace, its process 1 started there
+/// ([`programs::chroot_init`]); the mounts ([`mount`]); and the shell
+/// ([`find_shell`]).
 ///
 /// # Errors
 ///
@@ -187,17 +209,20 @@ pub(crate) fn prepare<'c>(
 ) -> Result<Prepared<'c>, ChrootError> {
     let processes = context.processes();
     processes
-        .probe_namespaces(false)
+        .probe_namespaces(true)
         .map_err(ChrootError::Namespace)?;
     let interaction = ConsoleInteraction::new(*system);
     let writable = ask_and_unlock(context, &interaction, state, settings, fs)?;
     system.console.screen(Screen::Clear);
     system.console.screen(Screen::ShowCursor);
-    let namespace = processes
+    let mut namespace = processes
         .mount_namespace()
         .map_err(ChrootError::Namespace)?;
     copies::detach(context.files());
-    let mounts = mount(context, state, fs, writable, namespace)?;
+    let pids = namespace
+        .pid_namespace(&programs::chroot_init())
+        .map_err(ChrootError::Namespace)?;
+    let mounts = mount(context, state, fs, writable, namespace, pids)?;
     find_shell(context, system.console, mounts, fs)
 }
 
@@ -250,8 +275,10 @@ fn ask_and_unlock(
 /// mount of a filesystem; this system's `/etc/resolv.conf`, read-only,
 /// over the filesystem's, before anything else is mounted below it
 /// ([`resolv::name_servers`]); then, as `zfs-chroot` did, the kernel's
-/// file systems ([`kernel::mount`]): `/tmp` bound below it, a `proc`, a
-/// `sysfs` and `/dev` bound below it; on EFI, one `efivarfs` on the
+/// file systems ([`kernel::mount`]): `/tmp` bound below it, a `proc` of
+/// the process ID namespace `pids`, a `sysfs` and `/dev` bound
+/// below it, the `proc`'s `sys` and the `sysfs` read-only unless
+/// `writable`; on EFI, one `efivarfs` on the
 /// chroot's `sysfs`, with this system's remounted in the chroot's mode
 /// where it is mounted; and a `devpts` where the bound `/dev` has `pts`. A
 /// mount point that is a symbolic link, or passes through one, is not
@@ -262,13 +289,16 @@ fn ask_and_unlock(
 ///
 /// [`ChrootError::Mount`] when the filesystem could not be mounted, or its
 /// mount point is refused, with an error line that says why; nothing is
-/// created or mounted then, and the namespace ends.
+/// created or mounted then, and the namespace ends. [`ChrootError::Start`]
+/// when the `proc` of a read-only chroot, whose `sys` stays writable,
+/// cannot be detached ([`kernel::mount`]).
 fn mount<'c>(
     context: &'c Context<'_>,
     state: &State<'_>,
     fs: &FilesystemName,
     writable: bool,
     namespace: Box<dyn ChrootNamespace + 'c>,
+    pids: PidSpace,
 ) -> Result<Mounts<'c>, ChrootError> {
     let files = context.files();
     let root = if writable {
@@ -280,6 +310,8 @@ fn mount<'c>(
     let mount = Mount::new(context.runner(), files);
     let mut mounts = Mounts {
         _namespace: namespace,
+        pids,
+        policy: CapabilityPolicy::of_mode(writable),
         host: None,
         notices: vec![notice(&fs.to_string(), writable)],
         at,
@@ -290,12 +322,13 @@ fn mount<'c>(
     mounts
         .notices
         .extend(resolv::name_servers(mount, files, &at));
-    kernel::mount(mount, &at, writable, &mut mounts);
+    kernel::mount(mount, &at, writable, &mut mounts).map_err(ChrootError::Start)?;
     Ok(mounts)
 }
 
 /// Finds the shell that runs in the chroot of `mounts`, as `zfs-chroot`
-/// did ([`Chroot::find`]), then says on `console` what is mounted how, or
+/// did ([`Chroot::find`]), in its process ID namespace and with the
+/// capabilities of its mode, then says on `console` what is mounted how, or
 /// why it is not, and `/tmp`, which is this system's, last, where it is
 /// mounted.
 ///
@@ -310,7 +343,8 @@ fn find_shell<'c>(
     mounts: Mounts<'c>,
     fs: &FilesystemName,
 ) -> Result<Prepared<'c>, ChrootError> {
-    let chroot = Chroot::find(context.runner(), context.files(), &mounts.at, fs)
+    let (runner, files) = (context.runner(), context.files());
+    let chroot = Chroot::find(runner, files, &mounts.at, fs, &mounts.pids, mounts.policy)
         .map_err(ChrootError::Start)?
         .ok_or_else(|| ChrootError::NoShell(fs.clone()))?;
     let mut said = mounts.notices.join("\n");

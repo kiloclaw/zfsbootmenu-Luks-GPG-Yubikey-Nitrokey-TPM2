@@ -1,11 +1,14 @@
 //! The kernel's file systems in a chroot, as `zfs-chroot` mounted them:
-//! this system's `/tmp`, a `proc`, a `sysfs` and this system's `/dev`
-//! below the root; on EFI, an `efivarfs` on the chroot's `sysfs`; and a
-//! `devpts` on its `/dev`. Each mount point is walked right before its
-//! mount ([`obstacle`]): one that is a symbolic link, or passes through
-//! one, is not mounted, and a notice says why. A mount that fails is left
-//! out, as `zfs-chroot` left it. Each mount is left as soon as it is made:
-//! the end of the chroot's mount namespace takes it.
+//! this system's `/tmp`, a `proc` of the chroot's process ID namespace, a
+//! `sysfs` and this system's `/dev` below the root, the `proc`'s `sys` and
+//! the `sysfs` read-only in a read-only chroot, which has no `proc` where
+//! its `sys` cannot be made read-only; on EFI, an `efivarfs` on
+//! the chroot's `sysfs`; and a `devpts` on its `/dev`. Each mount point
+//! is walked right before its mount ([`obstacle`]): one that is a symbolic
+//! link, or passes through one, is not mounted, and a notice says why. A
+//! mount that fails is left out, as `zfs-chroot` left it. Each mount is
+//! left as soon as it is made: the end of the chroot's mount namespace
+//! takes it.
 //!
 //! This system's `/tmp` is bound alone, without the mounts below it, but
 //! its directories are this system's: removing one that is a mount point
@@ -14,6 +17,7 @@
 //! below `/run/zfsbootmenu-keys` (`zbm_luks::keyfile`), and this system's
 //! `/run` is not bound (the name servers' `tmpfs` is the chroot's own).
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use zbm_tools::mount::{HostEfivars, Mount, Mounted};
@@ -31,17 +35,42 @@ const EFIVARS: &str = "/sys/firmware/efi/efivars";
 /// Mounts the kernel's file systems with `mount` below the root at `at`,
 /// in the chroot's mode, read/write when `writable`, with a notice in
 /// `mounts` for each one refused: `/tmp`, which `mounts` records,
-/// `/proc`, `/sys` and `/dev`; then, on EFI, an `efivarfs` only where the
-/// chroot's `sysfs` is mounted, and a `devpts` only where `/dev` is bound
-/// and has `pts`.
-pub(super) fn mount<'c>(mount: Mount<'c>, at: &Path, writable: bool, mounts: &mut Mounts<'c>) {
+/// `/proc`, of the process ID namespace of `mounts`, with its `sys`
+/// read-only unless `writable` ([`proc_sys_read_only`]), `/sys`,
+/// read-only unless `writable`, and `/dev`; then, on EFI, an `efivarfs`
+/// only where the chroot's `sysfs` is mounted, and a `devpts` only where
+/// `/dev` is bound and has `pts`.
+///
+/// # Errors
+///
+/// When the `proc` of a read-only chroot, whose `sys` stays writable,
+/// cannot be detached: the chroot is refused then, before any of its
+/// programs runs.
+pub(super) fn mount<'c>(
+    mount: Mount<'c>,
+    at: &Path,
+    writable: bool,
+    mounts: &mut Mounts<'c>,
+) -> io::Result<()> {
     let [tmp, proc, sys, dev] = MOUNT_POINTS;
     let bound_tmp = on(mounts, at, tmp, |target| {
         mount.bind(Path::new("/tmp"), target)
     });
     mounts.tmp = bound_tmp.is_some();
-    on(mounts, at, proc, |target| mount.proc(target));
-    let sysfs = on(mounts, at, sys, |target| mount.sysfs(target));
+    let pids = mounts.pids.clone();
+    let proc = on(mounts, at, proc, |target| mount.proc(target, Some(&pids)));
+    if let Some(proc) = proc
+        && !writable
+    {
+        proc_sys_read_only(mount, at, &proc, mounts)?;
+    }
+    let sysfs = on(mounts, at, sys, |target| {
+        if writable {
+            mount.sysfs(target)
+        } else {
+            mount.sysfs_read_only(target)
+        }
+    });
     let bound_dev = on(mounts, at, dev, |target| {
         mount.bind(Path::new("/dev"), target)
     });
@@ -55,6 +84,47 @@ pub(super) fn mount<'c>(mount: Mount<'c>, at: &Path, writable: bool, mounts: &mu
     {
         let _ = devpts.leave();
     }
+    Ok(())
+}
+
+/// Binds `proc/sys` below the root at `at` on itself, read-only, where
+/// nothing is in the way ([`allowed`]): in a read-only chroot, whose
+/// programs keep the right to write what root may write, the kernel's
+/// settings stay as they are. Where that fails, the `proc` mounted on
+/// `proc` is detached, with a bind left read/write on its `sys`, and a
+/// notice says so: some settings, as `kernel.core_pattern`, have the
+/// kernel run a program of the chroot's choice outside it.
+///
+/// # Errors
+///
+/// When the `proc` cannot be detached.
+fn proc_sys_read_only<'c>(
+    mount: Mount<'c>,
+    at: &Path,
+    proc: &Path,
+    mounts: &mut Mounts<'c>,
+) -> io::Result<()> {
+    if let Some(sys) = allowed(mounts, at, "proc/sys", "/proc/sys") {
+        match mount.bind_read_only(&sys, &sys) {
+            Ok(bound) => {
+                let _ = bound.leave();
+                return Ok(());
+            }
+            Err(refused) => {
+                if let Some(writable) = refused.writable {
+                    let _ = writable.leave();
+                }
+                tracing::warn!(
+                    code = refused.code,
+                    "/proc/sys cannot be made read-only in the chroot"
+                );
+            }
+        }
+    }
+    mounts.files.detach(proc)?;
+    let why = "its sys could not be made read-only";
+    mounts.notices.push(not_mounted("/proc", why));
+    Ok(())
 }
 
 /// Mounts with `how` on `path` below the root at `at` where nothing is in

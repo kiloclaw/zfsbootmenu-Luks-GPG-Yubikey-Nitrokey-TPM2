@@ -150,16 +150,22 @@ fn enter(root: &CStr) -> io::Result<()> {
 /// Gives up the capabilities whose bits `mask` holds, in the calling
 /// thread: from the bounding set first, which needs `CAP_SETPCAP`, then
 /// from the effective, permitted and inheritable sets; the ambient set is
-/// emptied. Nothing changes for a mask of 0. Allocates nothing.
+/// emptied. Nothing changes for a mask of 0. A capability the kernel
+/// does not know, as `CAP_BPF` before Linux 5.8, is one nothing can hold:
+/// the bounding set refuses it with `EINVAL`, which is no failure here.
+/// Allocates nothing.
 fn drop_capabilities(mask: u64) -> io::Result<()> {
     use rustix::thread::{CapabilitySet, CapabilitySets};
     if mask == 0 {
         return Ok(());
     }
     for number in (0..u64::BITS).filter(|number| mask & (1 << number) != 0) {
-        rustix::thread::remove_capability_from_bounding_set(CapabilitySet::from_bits_retain(
+        match rustix::thread::remove_capability_from_bounding_set(CapabilitySet::from_bits_retain(
             1 << number,
-        ))?;
+        )) {
+            Ok(()) | Err(Errno::INVAL) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     let sets = rustix::thread::capabilities(None)?;
     let kept = !CapabilitySet::from_bits_retain(mask);

@@ -153,11 +153,14 @@ fn without_authority_nothing_is_imported_or_mounted() {
     let prepared = std::cell::Cell::new(0);
     let prepare = || {
         prepared.set(prepared.get() + 1);
+        let (pids, _) = io::pipe()?;
         Ok::<_, io::Error>(Ready(Chroot {
             root: "/zfsbootmenu/environments/tank/ROOT/be@old/mnt".into(),
             shell: "/bin/sh".into(),
             args: Vec::new(),
             name: "tank/ROOT/be@old".parse().unwrap(),
+            pids: std::os::fd::OwnedFd::from(pids).into(),
+            capabilities: zbm_tools::programs::CapabilityPolicy::ReadOnly,
         }))
     };
 

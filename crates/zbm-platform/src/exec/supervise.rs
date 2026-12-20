@@ -105,7 +105,9 @@ impl Supervisor {
     ///
     /// # Errors
     ///
-    /// When the child cannot be waited for.
+    /// When the child cannot be waited for. A child that cannot be watched
+    /// any more is killed and collected first: one left uncollected in a
+    /// chroot's process ID namespace would keep the namespace from ending.
     pub(super) fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
         while !self.killed.get() {
             if self.is_over() {
@@ -115,8 +117,14 @@ impl Supervisor {
             if let Some(process) = &self.process {
                 let mut fds = vec![process.as_fd()];
                 fds.extend(self.cancel.as_ref().map(AsFd::as_fd));
-                if poll_readable(&fds, self.remaining())?.first() == Some(&true) {
-                    break;
+                match poll_readable(&fds, self.remaining()) {
+                    Ok(ready) if ready.first() == Some(&true) => break,
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.kill();
+                        let _ = child.wait();
+                        return Err(error);
+                    }
                 }
             } else {
                 if child.try_wait()?.is_some() {

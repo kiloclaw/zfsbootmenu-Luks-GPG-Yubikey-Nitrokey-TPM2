@@ -1,6 +1,8 @@
 //! Namespaces of the calling thread: a mount namespace of its own, which
 //! the thread leaves again ([`MountNamespace`]), and a process ID
-//! namespace that only chosen children enter ([`PidNamespace`]).
+//! namespace that only chosen children enter ([`PidNamespace`]); and the
+//! empty root of that namespace's process 1
+//! ([`enter_detached_empty_root`]).
 //!
 //! Each call changes the calling thread alone, and each reads its
 //! namespaces through `/proc/thread-self`: `/proc/self` names the thread
@@ -245,15 +247,22 @@ impl PidNamespace {
     }
 
     /// Has `spawn`, which must start one process, start it in this
-    /// namespace.
+    /// namespace. The process is this thread's child, not a child of the
+    /// namespace's process 1, so this process must collect it: until it
+    /// does, the namespace's process 1 cannot finish ending.
     ///
     /// # Errors
     ///
     /// `InvalidInput` on a thread other than the one that made the
     /// namespace, whose program would not share its mount namespace; when
     /// the thread cannot enter the namespace or go back, or `spawn` fails:
-    /// with `ENOMEM` once the namespace's process 1 has ended.
-    pub fn spawn_in<T>(&self, spawn: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    /// with `ENOMEM` once the namespace's process 1 has ended. A process
+    /// started before the thread could not go back is killed and
+    /// collected.
+    pub fn spawn_in(
+        &self,
+        spawn: impl FnOnce() -> io::Result<std::process::Child>,
+    ) -> io::Result<std::process::Child> {
         if rustix::thread::gettid() != self.thread {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -263,9 +272,48 @@ impl PidNamespace {
         let active = open_namespace(PIDS)?;
         enter(&self.fd, LinkNameSpaceType::ProcessID)?;
         let started = spawn();
-        enter(&active, LinkNameSpaceType::ProcessID)?;
+        if let Err(error) = enter(&active, LinkNameSpaceType::ProcessID) {
+            if let Ok(mut child) = started {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(error);
+        }
         started
     }
+}
+
+/// Makes the calling thread's root an empty, read-only `tmpfs` that is
+/// mounted nowhere, and its working directory that root's top: the root
+/// of a process that is to keep none of the files it started among.
+/// Nothing is mounted for it (`fsopen` and `fsmount`, without
+/// `move_mount`), so `..` stays inside, and `/proc/PID/root` of the
+/// process lists nothing. The root is the thread's alone only when it
+/// shares no directories with another thread, as in a process of one
+/// thread, or a thread in a [`MountNamespace`] of its own.
+///
+/// # Errors
+///
+/// When the `tmpfs` cannot be made (`EPERM` without `CAP_SYS_ADMIN`;
+/// before Linux 5.2, which has no `fsopen`), or entered (`EPERM` without
+/// `CAP_SYS_CHROOT`); the root is then as it was.
+pub fn enter_detached_empty_root() -> io::Result<()> {
+    use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags};
+    let tmpfs = rustix::mount::fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC)?;
+    rustix::mount::fsconfig_create(&tmpfs)?;
+    let flags = FsMountFlags::FSMOUNT_CLOEXEC;
+    let root = rustix::mount::fsmount(&tmpfs, flags, MountAttrFlags::MOUNT_ATTR_RDONLY)?;
+    let here = rustix::fs::open(
+        ".",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::process::fchdir(&root)?;
+    if let Err(error) = rustix::process::chroot(c".") {
+        let _ = rustix::process::fchdir(&here);
+        return Err(error.into());
+    }
+    Ok(rustix::process::chdir(c"/")?)
 }
 
 /// Checks that the calling thread can make a mount namespace and, when

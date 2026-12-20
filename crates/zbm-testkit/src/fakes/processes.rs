@@ -36,12 +36,25 @@ pub struct FakeProcesses {
     namespaces: Arc<Mutex<Namespaces>>,
 }
 
+/// Which namespaces fail.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Refused {
+    /// None.
+    #[default]
+    Nothing,
+    /// Process ID namespaces alone
+    /// ([`FakeProcesses::fail_pid_namespaces`]).
+    Pids,
+    /// Every one, and the probes ([`FakeProcesses::fail_namespaces`]).
+    All,
+}
+
 /// The namespaces' record.
 #[derive(Default)]
 struct Namespaces {
     events: Vec<NamespaceEvent>,
     entered: usize,
-    refused: bool,
+    refused: Refused,
     /// Whether the next end fails ([`FakeProcesses::fail_namespace_end`]).
     stuck: bool,
     /// Whether an end failed.
@@ -78,7 +91,15 @@ impl FakeProcesses {
     /// Makes every namespace, and every probe, fail with
     /// `PermissionDenied`, as without `CAP_SYS_ADMIN`.
     pub fn fail_namespaces(&self) -> &FakeProcesses {
-        lock(&self.namespaces).refused = true;
+        lock(&self.namespaces).refused = Refused::All;
+        self
+    }
+
+    /// Makes every process ID namespace fail with `PermissionDenied`,
+    /// after the mount namespace was made, as when its process 1 cannot
+    /// start; probes still pass.
+    pub fn fail_pid_namespaces(&self) -> &FakeProcesses {
+        lock(&self.namespaces).refused = Refused::Pids;
         self
     }
 
@@ -104,7 +125,7 @@ impl FakeProcesses {
     /// Records `event`, or refuses it when namespaces fail.
     fn record(&self, event: NamespaceEvent) -> io::Result<()> {
         let mut namespaces = lock(&self.namespaces);
-        if namespaces.refused && event != NamespaceEvent::Ended {
+        if namespaces.refused == Refused::All && event != NamespaceEvent::Ended {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         match event {
@@ -185,6 +206,9 @@ impl ChrootNamespace for FakeNamespace<'_> {
                 io::ErrorKind::InvalidInput,
                 "a process ID namespace has one process 1",
             ));
+        }
+        if lock(&self.processes.namespaces).refused == Refused::Pids {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.processes
             .record(NamespaceEvent::PidSpace(Box::new(init.clone())))?;

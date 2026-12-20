@@ -18,15 +18,17 @@ fn each_special_mount_runs_mount_with_its_type_and_options() {
     let (runner, files) = (FakeRunner::new(), FakeFiles::new());
     let mount = Mount::new(&runner, &files);
     let tmp = mount.bind(Path::new("/tmp"), &below("tmp")).unwrap();
-    let proc = mount.proc(&below("proc")).unwrap();
+    let pids = pid_space();
+    let proc = mount.proc(&below("proc"), Some(&pids)).unwrap();
     let sys = mount.sysfs(&below("sys")).unwrap();
+    let read_only = mount.sysfs_read_only(&below("sys")).unwrap();
     let pts = mount.devpts(&below("dev/pts")).unwrap();
     let efivars = mount
         .efivarfs_in(&below("sys/firmware/efi/efivars"), "ro")
         .unwrap();
     let run = mount.tmpfs(&below("run")).unwrap();
     assert_eq!(tmp.path(), below("tmp"));
-    for mounted in [tmp, proc, sys, pts, efivars, run] {
+    for mounted in [tmp, proc, sys, read_only, pts, efivars, run] {
         let _ = mounted.leave();
     }
     assert_eq!(
@@ -35,16 +37,31 @@ fn each_special_mount_runs_mount_with_its_type_and_options() {
             format!("mount -B /tmp {ROOT}/tmp"),
             format!("mount -t proc proc {ROOT}/proc"),
             format!("mount -t sysfs sys {ROOT}/sys"),
+            format!("mount -t sysfs -o ro sys {ROOT}/sys"),
             format!("mount -t devpts pts {ROOT}/dev/pts"),
             format!("mount -t efivarfs efivarfs {ROOT}/sys/firmware/efi/efivars -o ro"),
             format!("mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs {ROOT}/run"),
         ]
     );
-    // Their messages show on the console, as the legacy script's did.
+    // Their messages show on the console, as the legacy script's did, and
+    // only the `proc` is mounted in a process ID namespace.
     for call in runner.calls() {
         assert_eq!(call.get_stdout(), Stream::Inherit, "{}", call.display());
         assert_eq!(call.get_stderr(), Stream::Inherit, "{}", call.display());
+        let space = call.program() == "mount" && call.get_args()[1] == "proc";
+        assert_eq!(
+            call.get_pid_namespace(),
+            space.then_some(&pids),
+            "{}",
+            call.display()
+        );
     }
+}
+
+/// A process ID namespace's token, which names none.
+fn pid_space() -> PidSpace {
+    let (reader, _writer) = std::io::pipe().unwrap();
+    PidSpace::from(std::os::fd::OwnedFd::from(reader))
 }
 
 #[test]
@@ -54,8 +71,9 @@ fn a_failed_mount_returns_its_code_and_mounts_nothing() {
     let mount = Mount::new(&runner, &files);
     let target = below("dev");
     assert_eq!(mount.bind(Path::new("/dev"), &target).err(), Some(32));
-    assert_eq!(mount.proc(&below("proc")).err(), Some(32));
+    assert_eq!(mount.proc(&below("proc"), None).err(), Some(32));
     assert_eq!(mount.sysfs(&below("sys")).err(), Some(32));
+    assert_eq!(mount.sysfs_read_only(&below("sys")).err(), Some(32));
     assert_eq!(mount.devpts(&below("dev/pts")).err(), Some(32));
     assert_eq!(mount.tmpfs(&below("run")).err(), Some(32));
     assert_eq!(
@@ -67,7 +85,7 @@ fn a_failed_mount_returns_its_code_and_mounts_nothing() {
     assert_eq!(HostEfivars::remount(mount, "rw").err(), Some(32));
     // Nothing was mounted, so nothing is unmounted, nor set back.
     let lines = runner.lines();
-    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert_eq!(lines.len(), 8, "{lines:?}");
     assert!(
         lines.iter().all(|line| line.starts_with("mount ")),
         "{lines:?}"
@@ -83,7 +101,7 @@ fn guards_unmount_in_reverse() {
             .zfs("tank/ROOT/void", Path::new(ROOT), true, Shown::Hidden)
             .unwrap();
         let _tmp = mount.bind(Path::new("/tmp"), &below("tmp")).unwrap();
-        let _proc = mount.proc(&below("proc")).unwrap();
+        let _proc = mount.proc(&below("proc"), None).unwrap();
         let _sys = mount.sysfs(&below("sys")).unwrap();
         let _dev = mount.bind(Path::new("/dev"), &below("dev")).unwrap();
         let _host = HostEfivars::remount(mount, "rw").unwrap();
@@ -113,7 +131,7 @@ fn an_inner_guard_ignores_a_target_already_unmounted() {
     let (runner, files) = (FakeRunner::new(), FakeFiles::new());
     let mount = Mount::new(&runner, &files);
     let tmp = mount.bind(Path::new("/tmp"), &below("tmp")).unwrap();
-    let proc = mount.proc(&below("proc")).unwrap();
+    let proc = mount.proc(&below("proc"), None).unwrap();
     // The user unmounted /tmp in the chroot.
     runner.respond(&format!("umount {ROOT}/tmp"), 32, "");
     drop(proc);

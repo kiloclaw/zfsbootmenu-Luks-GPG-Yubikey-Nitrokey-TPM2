@@ -241,3 +241,26 @@ fn a_probe_leaves_the_thread_where_it_was() {
     });
     thread.join().unwrap();
 }
+
+#[test]
+fn a_detached_empty_root_holds_nothing_and_has_no_way_out() {
+    let thread = std::thread::spawn(|| {
+        // A namespace of its own, which gives the thread directories of
+        // its own, and its root back at the end.
+        let namespace = match MountNamespace::private() {
+            Ok(namespace) => namespace,
+            Err(error) => return assert_refused(&error),
+        };
+        let outside = std::fs::read_dir("/").unwrap().count();
+        enter_detached_empty_root().unwrap();
+        for path in ["/", "/..", "../.."] {
+            assert_eq!(std::fs::read_dir(path).unwrap().count(), 0, "{path}");
+        }
+        assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new("/"));
+        let error = std::fs::create_dir("/x").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(30), "{error}"); // EROFS
+        namespace.end().unwrap();
+        assert_eq!(std::fs::read_dir("/").unwrap().count(), outside);
+    });
+    thread.join().unwrap();
+}

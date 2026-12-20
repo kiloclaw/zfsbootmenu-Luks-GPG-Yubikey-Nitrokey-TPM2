@@ -9,6 +9,7 @@ use super::*;
 use crate::auth::Lock;
 
 mod copies;
+mod efivarfs;
 mod links;
 mod menu;
 mod namespace;
@@ -99,13 +100,24 @@ fn ran(fake: &FakeSystem) -> Vec<String> {
         .collect()
 }
 
-/// Whether nothing on `fake` was unmounted, and the one mount namespace
-/// made, after the probe, has ended: its end takes the chroot's mounts.
+/// What the namespaces of a chroot do until they end: the probe, the
+/// mount namespace, the process ID namespace and its process 1.
+fn namespaces_made() -> [NamespaceEvent; 3] {
+    let init = Box::new(zbm_tools::programs::chroot_init());
+    [
+        NamespaceEvent::Probed(true),
+        NamespaceEvent::Entered,
+        NamespaceEvent::PidSpace(init),
+    ]
+}
+
+/// Whether nothing on `fake` was unmounted, and the namespaces made,
+/// after the probe, have ended: their end takes the chroot's mounts and
+/// processes.
 fn nothing_left_but_the_namespace_end(fake: &FakeSystem) -> bool {
     let unmounted = ran(fake).iter().any(|line| line.starts_with("umount"));
     let events = fake.processes.namespace_events();
-    let made = [NamespaceEvent::Probed(false), NamespaceEvent::Entered];
-    let ended = events == [&made[..], &[NamespaceEvent::Ended]].concat();
+    let ended = events == [&namespaces_made()[..], &[NamespaceEvent::Ended]].concat();
     !unmounted && ended && !fake.processes.in_namespace()
 }
 
@@ -130,6 +142,12 @@ fn in_namespace_at(
         None
     });
     seen
+}
+
+/// Where `line` is in `lines`, which has it.
+fn position(lines: &[String], line: &str) -> usize {
+    let at = lines.iter().position(|ran| ran == line);
+    at.unwrap_or_else(|| panic!("{line} in {lines:#?}"))
 }
 
 /// Whether the question was asked on `fake`'s console.
@@ -299,6 +317,20 @@ fn legacy_mounts() -> Vec<String> {
     ]
 }
 
+/// The mounts of a chroot of `tank/ROOT/be`, read-only, below [`MP`]: as
+/// read/write, with `/proc/sys` bound read-only and a read-only `sysfs`.
+fn read_only_mounts() -> Vec<String> {
+    let mut mounts = legacy_mounts();
+    mounts[0] = format!("mount -o zfsutil,ro -t zfs tank/ROOT/be {MP}");
+    mounts[3] = format!("mount -t sysfs -o ro sys {MP}/sys");
+    let proc_sys = [
+        format!("mount -B {MP}/proc/sys {MP}/proc/sys"),
+        format!("mount -o remount,bind,ro {MP}/proc/sys"),
+    ];
+    mounts.splice(3..3, proc_sys);
+    mounts
+}
+
 #[test]
 fn the_mounts_run_in_the_legacy_order() {
     // The question is asked: the namespace is entered after it.
@@ -327,11 +359,10 @@ fn the_mounts_run_in_the_legacy_order() {
         None
     });
     open_on(&fake, "tank/ROOT/be").unwrap();
-    let mut expected = legacy_mounts();
-    expected[0] = format!("mount -o zfsutil,ro -t zfs tank/ROOT/be {MP}");
+    let expected = read_only_mounts();
     let lines = ran(&fake);
-    assert_eq!(lines[..6], expected);
-    assert_eq!(lines[6..8], ["/bin/sh -c exit 0", "/bin/sh"]);
+    assert_eq!(lines[..8], expected);
+    assert_eq!(lines[8..10], ["/bin/sh -c exit 0", "/bin/sh"]);
     // The screen is cleared, with the cursor on, after the question and
     // before the namespace; every mount and shell runs in it.
     let seen = seen.lock().unwrap();
@@ -397,103 +428,6 @@ fn efi(fake: &FakeSystem) {
     fake.files.file(
         "/proc/thread-self/mounts",
         "efivarfs /sys/firmware/efi/efivars efivarfs ro 0 0\n",
-    );
-}
-
-#[test]
-fn on_efi_the_host_efivars_follow_the_mode_and_go_back_to_read_only() {
-    for (readonly, mode, said) in [("off", "rw", "read/write"), ("on", "ro", "read-only")] {
-        let fake = machine(readonly);
-        efi(&fake);
-        let host = "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o";
-        let seen = in_namespace_at(&fake, &[host]);
-        open_on(&fake, "tank/ROOT/be").unwrap();
-        let lines = ran(&fake);
-        let inside = format!("{MP}/sys/firmware/efi/efivars");
-        let efivarfs = [
-            format!("{host} remount,{mode}"),
-            format!("mount -t efivarfs efivarfs {inside} -o {mode}"),
-        ];
-        assert_eq!(lines[5..7], efivarfs, "{lines:#?}");
-        assert_eq!(lines.last(), Some(&format!("{host} remount,ro")));
-        assert_eq!(lines[lines.len() - 2], "/bin/sh");
-        // Remounted in the namespace, and set back once it ended.
-        let host_lines = [
-            (format!("{host} remount,{mode}"), true),
-            (format!("{host} remount,ro"), false),
-        ];
-        assert_eq!(seen.lock().unwrap()[..], host_lines);
-        let events = fake.processes.namespace_events();
-        assert_eq!(events.last(), Some(&NamespaceEvent::Ended));
-        let shown = decolorize(&fake.console.output_text());
-        assert!(
-            shown.contains(&format!("* efivarfs is mounted {said}\n")),
-            "{shown}"
-        );
-    }
-
-    // The host's set to the mode, but none mounted in the chroot: it is
-    // set back all the same (at once, `links.rs` shows), and no notice says
-    // one is mounted.
-    let fake = machine("off");
-    efi(&fake);
-    let inside = format!("mount -t efivarfs efivarfs {MP}/sys/firmware/efi/efivars -o rw");
-    fake.runner.respond(&inside, 32, "");
-    open_on(&fake, "tank/ROOT/be").unwrap();
-    let lines = ran(&fake);
-    assert!(
-        lines.iter().any(|line| line.ends_with("remount,ro")),
-        "{lines:#?}"
-    );
-    assert!(!fake.console.output_text().contains("efivarfs"));
-}
-
-#[test]
-fn on_bios_no_efivarfs_is_touched() {
-    let bios = machine("off");
-    open_on(&bios, "tank/ROOT/be").unwrap();
-    // On EFI, an efivarfs that cannot be remounted is left alone.
-    let refused = machine("off");
-    efi(&refused);
-    refused.runner.respond(
-        "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o remount,rw",
-        32,
-        "",
-    );
-    open_on(&refused, "tank/ROOT/be").unwrap();
-    let lines = ran(&bios);
-    assert!(
-        !lines.iter().any(|line| line.contains("efivar")),
-        "{lines:?}"
-    );
-    let lines = ran(&refused);
-    let efivarfs: Vec<_> = lines
-        .iter()
-        .filter(|line| line.contains("efivar"))
-        .collect();
-    assert_eq!(efivarfs.len(), 1, "{lines:#?}");
-}
-
-#[test]
-fn on_efi_an_efivarfs_not_mounted_on_the_host_is_mounted_in_the_chroot_alone() {
-    // It is the only one, and it ends with the namespace.
-    let fake = machine("on");
-    fake.files.dir("/sys/firmware/efi");
-    open_on(&fake, "tank/ROOT/be").unwrap();
-    let lines = ran(&fake);
-    let inside = format!("{MP}/sys/firmware/efi/efivars");
-    let efivarfs = format!("mount -t efivarfs efivarfs {inside} -o ro");
-    assert_eq!(lines[5], efivarfs, "{lines:#?}");
-    let host = "mount -t efivarfs efivarfs /sys/firmware/efi/efivars";
-    assert!(
-        !lines.iter().any(|line| line.starts_with(host)),
-        "{lines:#?}"
-    );
-    assert_eq!(lines.last().map(String::as_str), Some("/bin/sh"));
-    let shown = decolorize(&fake.console.output_text());
-    assert!(
-        shown.contains("* efivarfs is mounted read-only\n"),
-        "{shown}"
     );
 }
 

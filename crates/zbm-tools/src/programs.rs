@@ -14,7 +14,7 @@ use zbm_platform::{Command, Input, Output, Runner, Signal, Stream};
 
 mod chroot;
 
-pub use self::chroot::Chroot;
+pub use self::chroot::{CapabilityPolicy, Chroot};
 
 /// `command` with the console as its standard input, output and error.
 fn on_console(command: Command) -> Command {
@@ -259,6 +259,19 @@ pub fn legacy_function(
 
 /// Where the boot image installs `zbm`.
 pub const ZBM: &str = "/libexec/zbm";
+
+/// The process 1 of a chroot's process ID namespace (`zbm chroot-init`),
+/// for `ChrootNamespace::pid_namespace` (`zbm_platform::process`), which
+/// gives it its standard input: killed when the thread that starts it
+/// ends, and its standard output and error one pipe, whose first line
+/// says that it is set up, or why not.
+pub fn chroot_init() -> Command {
+    Command::new(ZBM)
+        .arg("chroot-init")
+        .stdout(Stream::Capture)
+        .merge_stderr()
+        .parent_death_signal(Signal::Kill)
+}
 
 /// Asks the console on the display to hand the display, the keyboards and
 /// the virtual terminal back to the kernel, and waits until it did

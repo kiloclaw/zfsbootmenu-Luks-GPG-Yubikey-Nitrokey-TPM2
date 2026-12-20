@@ -179,11 +179,14 @@ fn key_scripts_shells_and_applets() {
     )
     .unwrap();
     interactive_shell(&runner, ShellRoot::Image).unwrap();
+    let (reader, _writer) = std::io::pipe().unwrap();
     let chroot = Chroot {
         root: "/zfsbootmenu/environments/tank/ROOT/be@old/mnt".into(),
         shell: "/bin/sh".into(),
         args: Vec::new(),
         name: "tank/ROOT/be@old".parse().unwrap(),
+        pids: std::os::fd::OwnedFd::from(reader).into(),
+        capabilities: CapabilityPolicy::ReadOnly,
     };
     interactive_shell(&runner, ShellRoot::Chroot(&chroot)).unwrap();
     applet(&runner, "zluks", &["unlock"], &[("LUKS_RETRY", "1")]).unwrap();
@@ -221,6 +224,16 @@ fn key_scripts_shells_and_applets() {
         calls[3].get_env(),
         [("LUKS_RETRY".into(), Some("1".into()))]
     );
+}
+
+#[test]
+fn a_chroot_s_process_1_is_zbm_s_killed_with_the_thread_that_starts_it() {
+    let init = chroot_init();
+    assert_eq!(init.display(), "/libexec/zbm chroot-init");
+    assert_eq!(init.get_parent_death_signal(), Some(Signal::Kill));
+    assert_eq!(init.get_stdout(), Stream::Capture);
+    assert!(init.merges_stderr());
+    assert_eq!(init.get_pid_namespace(), None);
 }
 
 /// The program of [`LEGACY_FUNCTION`] on this machine, with `zbm` at

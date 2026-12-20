@@ -12,6 +12,7 @@ use std::io::Write;
 
 pub mod applets;
 mod chroot;
+mod chroot_init;
 mod complete;
 pub mod console;
 pub mod console_font;
@@ -384,6 +385,7 @@ mod tests {
             "poweroff",
             "firmware-setup",
             "zfs-chroot",
+            "chroot-init",
             "zkexec",
             "mount_esp",
             "logs",

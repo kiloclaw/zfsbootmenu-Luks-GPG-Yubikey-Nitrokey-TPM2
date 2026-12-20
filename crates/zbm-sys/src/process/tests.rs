@@ -241,6 +241,22 @@ fn a_child_gives_up_the_capabilities_of_its_mask_from_every_set() {
     assert_eq!(mask("CapAmb:", &setup).unwrap(), 0);
 }
 
+#[test]
+fn a_capability_the_kernel_does_not_know_is_given_up_already() {
+    let _guard = PROCESSES.lock().unwrap();
+    // `CAP_SYS_ADMIN`, and 63, which no kernel knows yet.
+    let admin = 1 << 21;
+    let setup = ChildSetup {
+        drop_capabilities: admin | 1 << 63,
+        ..ChildSetup::default()
+    };
+    // `CAP_SETPCAP`, which dropping from the bounding set needs.
+    if mask("CapEff:", &ChildSetup::default()).unwrap() & (1 << 8) == 0 {
+        return;
+    }
+    assert_eq!(mask("CapBnd:", &setup).unwrap() & admin, 0);
+}
+
 /// The mask of the line of the calling thread's status that starts with
 /// `key`.
 fn own_mask(key: &str) -> u64 {

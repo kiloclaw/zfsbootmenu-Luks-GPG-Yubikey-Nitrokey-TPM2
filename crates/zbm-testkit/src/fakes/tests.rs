@@ -460,6 +460,19 @@ fn processes_record_namespaces() {
 }
 
 #[test]
+fn a_refused_pid_namespace_leaves_the_mount_namespace_and_the_probe() {
+    use NamespaceEvent::{Ended, Entered, Probed};
+    let processes = FakeProcesses::default();
+    processes.fail_pid_namespaces();
+    processes.probe_namespaces(true).unwrap();
+    let mut namespace = processes.mount_namespace().unwrap();
+    let refused = namespace.pid_namespace(&Command::new("init")).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    namespace.end().unwrap();
+    assert_eq!(processes.namespace_events(), [Probed(true), Entered, Ended]);
+}
+
+#[test]
 fn a_namespace_that_cannot_end_strands_the_thread() {
     let processes = FakeProcesses::default();
     assert!(processes.in_initial_mount_namespace());

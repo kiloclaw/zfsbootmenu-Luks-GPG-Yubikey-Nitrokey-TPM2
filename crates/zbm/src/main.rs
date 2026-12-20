@@ -9,9 +9,6 @@ fn main() -> std::process::ExitCode {
     // `cryptsetup` refusing a device while a key is written to it, must not end
     // the process that feeds it. Writes to a closed pipe fail instead, and the
     // runtime handles the failure (see "Signals" in crates/DESIGN.md).
-    // Secrets (ROADMAP.md #1): no core dump of the runtime, and no process but
-    // root's may read its memory. A failure leaves it as it was.
-    let _ = zbm_sys::memory::set_undumpable();
     let (argv0, args) = match zbm_platform::args::split(std::env::args_os(), "zbm") {
         Ok(split) => split,
         Err(message) => {
@@ -19,13 +16,20 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    let applet = zbm::applet_name(&argv0, &args);
+    // Secrets (ROADMAP.md #1): no core dump of the runtime, and no process but
+    // root's may read its memory. A failure leaves it as it was. The process 1
+    // of a chroot holds no secret, and stays dumpable, so that the chroot's
+    // programs may look at its root without `CAP_SYS_PTRACE` (`chroot-init`).
+    if applet != "chroot-init" {
+        let _ = zbm_sys::memory::set_undumpable();
+    }
     // A panic leaves a crash report in the state directory (see
     // `zbm_platform::crash`); where that does not exist, as on a booted system,
     // only the standard message on standard error remains.
     // The console on the display as its own user writes its reports in
     // its records, which the supervisor takes into the state directory once
     // it ended (ADR 0012).
-    let applet = zbm::applet_name(&argv0, &args);
     let base = std::path::Path::new(zbm::debug::BASE);
     let is_own_console =
         applet == "console" && zbm_sys::credentials().uid == zbm_platform::sandbox::CONSOLE_USER;

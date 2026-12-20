@@ -496,12 +496,27 @@ impl Runner for SystemRunner {
     }
 }
 
-/// Starts `command` with this process's streams, and leaves it running:
-/// for a process that outlives any run, such as a namespace's process 1.
-/// Its captured streams are pipes nobody reads.
-pub(crate) fn start(command: &Command) -> io::Result<std::process::Child> {
-    let (mut process, _merged) = process(command, Inherited::default())?;
-    spawn(&mut process, command)
+/// Starts `command` with `stdin` as its standard input and this
+/// process's other streams, and leaves it running: for a process that
+/// outlives any run, such as a namespace's process 1. The read end of its
+/// captured standard output, merged with its standard error where
+/// [`Command::merge_stderr`] says so, is returned for the caller to read;
+/// a captured standard error that is not merged is a pipe nobody reads.
+pub(crate) fn start(
+    command: &Command,
+    stdin: Stdio,
+) -> io::Result<(std::process::Child, Option<io::PipeReader>)> {
+    let (mut process, merged) = process(command, Inherited::default())?;
+    process.stdin(stdin);
+    let mut child = spawn(&mut process, command)?;
+    // The child has its copies of the merged pipe's write end: this
+    // process's must close, or reading the pipe would never end.
+    drop(process);
+    let stdout = child
+        .stdout
+        .take()
+        .map(|stdout| io::PipeReader::from(std::os::fd::OwnedFd::from(stdout)));
+    Ok((child, merged.or(stdout)))
 }
 
 /// Runs `command`, its inherited streams `inherited`.

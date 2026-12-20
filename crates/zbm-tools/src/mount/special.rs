@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use zbm_platform::Command;
+use zbm_platform::process::PidSpace;
 
 use super::{Mount, Mounted, Shown, shell_code, shown};
 
@@ -80,14 +81,21 @@ impl<'a> Mount<'a> {
         self.special(Command::new("mount").args(tmpfs), target)
     }
 
-    /// Mounts a `proc` on `target` (`mount -t proc proc TARGET`).
+    /// Mounts a `proc` on `target` (`mount -t proc proc TARGET`), of the
+    /// process ID namespace `pids` where one is given: `mount` runs in it,
+    /// and the `proc` shows its processes alone, its process 1 as 1.
     ///
     /// # Errors
     ///
     /// The exit status of `mount` when it failed, 126 when it could not
     /// start.
-    pub fn proc(self, target: &Path) -> Result<Mounted<'a>, i32> {
-        self.special(Command::new("mount").args(["-t", "proc", "proc"]), target)
+    pub fn proc(self, target: &Path, pids: Option<&PidSpace>) -> Result<Mounted<'a>, i32> {
+        let command = Command::new("mount").args(["-t", "proc", "proc"]);
+        let command = match pids {
+            Some(pids) => command.pid_namespace(pids.clone()),
+            None => command,
+        };
+        self.special(command, target)
     }
 
     /// Mounts a `sysfs` on `target` (`mount -t sysfs sys TARGET`).
@@ -98,6 +106,18 @@ impl<'a> Mount<'a> {
     /// start.
     pub fn sysfs(self, target: &Path) -> Result<Mounted<'a>, i32> {
         self.special(Command::new("mount").args(["-t", "sysfs", "sys"]), target)
+    }
+
+    /// Mounts a `sysfs` on `target`, read-only (`mount -t sysfs -o ro sys
+    /// TARGET`).
+    ///
+    /// # Errors
+    ///
+    /// The exit status of `mount` when it failed, 126 when it could not
+    /// start.
+    pub fn sysfs_read_only(self, target: &Path) -> Result<Mounted<'a>, i32> {
+        let sysfs = ["-t", "sysfs", "-o", "ro", "sys"];
+        self.special(Command::new("mount").args(sysfs), target)
     }
 
     /// Mounts a `devpts` on `target` (`mount -t devpts pts TARGET`).

@@ -16,9 +16,23 @@ fn name() -> FilesystemName {
     "tank/ROOT/be".parse().unwrap()
 }
 
-/// The chroot `find` gives on `files`, with `runner`.
+/// A process ID namespace's token, which names none.
+fn pid_space() -> PidSpace {
+    let (reader, _writer) = io::pipe().unwrap();
+    PidSpace::from(std::os::fd::OwnedFd::from(reader))
+}
+
+/// The chroot `find` gives on `files`, with `runner`, read-only.
 fn found(runner: &FakeRunner, files: &FakeFiles) -> io::Result<Option<Chroot>> {
-    Chroot::find(runner, files, Path::new(ROOT), &name())
+    let policy = CapabilityPolicy::ReadOnly;
+    Chroot::find(
+        runner,
+        files,
+        Path::new(ROOT),
+        &name(),
+        &pid_space(),
+        policy,
+    )
 }
 
 /// The shells `runner` tried, each as its command line.
@@ -36,7 +50,11 @@ fn the_first_shell_that_runs_in_the_chroot_is_taken() {
     files.file_with_mode(format!("{ROOT}/bin/busybox"), "", 0o755);
     runner.respond("/bin/sh -c exit 0", 127, "");
 
-    let chroot = found(&runner, &files).unwrap().unwrap();
+    let pids = pid_space();
+    let policy = CapabilityPolicy::ReadOnly;
+    let chroot = Chroot::find(&runner, &files, Path::new(ROOT), &name(), &pids, policy)
+        .unwrap()
+        .unwrap();
 
     assert_eq!(
         tried(&runner),
@@ -49,9 +67,15 @@ fn the_first_shell_that_runs_in_the_chroot_is_taken() {
             shell: "/bin/busybox".into(),
             args: vec!["sh".to_owned()],
             name: name(),
+            pids: pids.clone(),
+            capabilities: policy,
         }
     );
+    // Each probe runs as the shell would: in the chroot's namespace, with
+    // the capabilities of its mode.
     for call in runner.calls() {
+        assert_eq!(call.get_pid_namespace(), Some(&pids));
+        assert_eq!(call.get_drop_capabilities(), policy.dropped());
         assert_eq!(call.get_root(), Some(Path::new(ROOT)));
         assert_eq!(call.get_stdin(), &Input::Null);
         assert_eq!(
@@ -195,6 +219,8 @@ fn the_chroot_s_shell_has_its_root_its_ps1_and_no_prompt_command() {
         shell: "/bin/bash".into(),
         args: vec!["--norc".to_owned()],
         name: "tank/ROOT/be@old".parse().unwrap(),
+        pids: pid_space(),
+        capabilities: CapabilityPolicy::ReadOnly,
     };
 
     let ran = interactive_shell(&runner, ShellRoot::Chroot(&chroot)).unwrap();
@@ -219,4 +245,16 @@ fn the_chroot_s_shell_has_its_root_its_ps1_and_no_prompt_command() {
     assert_eq!(call.get_default_signals(), [Signal::Interrupt]);
     assert_eq!(call.get_stdin(), &Input::Inherit);
     assert_eq!(call.get_stdout(), Stream::Inherit);
+    assert_eq!(call.get_pid_namespace(), Some(&chroot.pids));
+    assert_eq!(call.get_drop_capabilities(), chroot.capabilities.dropped());
+}
+
+#[test]
+fn a_read_only_chroot_gives_up_what_reaches_past_its_files_and_a_writable_one_nothing() {
+    assert_eq!(CapabilityPolicy::of_mode(true), CapabilityPolicy::All);
+    assert_eq!(CapabilityPolicy::of_mode(false), CapabilityPolicy::ReadOnly);
+    assert_eq!(CapabilityPolicy::All.dropped(), 0);
+    // CAP_DAC_READ_SEARCH, SYS_MODULE, SYS_RAWIO, SYS_CHROOT, SYS_PTRACE,
+    // SYS_ADMIN, SYS_BOOT, PERFMON and BPF.
+    assert_eq!(CapabilityPolicy::ReadOnly.dropped(), 0x00c0_006f_0004);
 }

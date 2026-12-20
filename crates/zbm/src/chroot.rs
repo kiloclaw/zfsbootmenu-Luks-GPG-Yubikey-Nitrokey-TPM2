@@ -10,7 +10,12 @@
 //!
 //! The terminal's hang-up and interrupt, `SIGQUIT` and `SIGTERM` wait
 //! until it ends, as the legacy script trapped them: the chroot's shell
-//! gets them, and the applet unmounts what it mounted before it exits.
+//! gets them, and the applet ends the chroot's namespaces before it exits.
+//! When the applet itself is killed, the process 1 of the chroot gets
+//! `SIGKILL` as the applet's main thread ends, and the whole chroot ends
+//! with it. A takeover sends `SIGTERM` to the process 1 of a chroot that
+//! the menu holding the lock opened, which ends every process of the
+//! chroot as well.
 
 use std::error::Error as _;
 use std::io;

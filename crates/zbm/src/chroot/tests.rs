@@ -148,7 +148,7 @@ fn no_mount_namespace_exits_1_and_says_why_before_anything_is_mounted() {
     assert_eq!(status, 1);
     assert_eq!(
         stderr,
-        "zfs-chroot: unable to make a mount namespace for the chroot\n  permission denied\n"
+        "zfs-chroot: unable to make the namespaces of the chroot\n  permission denied\n"
     );
     assert_eq!(mounts_and_shells(&fake), Vec::<String>::new());
 }

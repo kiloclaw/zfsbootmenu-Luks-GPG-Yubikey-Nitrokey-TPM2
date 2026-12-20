@@ -3,9 +3,9 @@
 //! for `--help`, and the function that runs it.
 
 use crate::{
-    Applet, applets, chroot, complete, console, console_font, debug, esp, explain, fonts, help,
-    image, kexec, layouts, lock, logs, luks, measure, menu, power, report, run_hooks, snapshots,
-    unlock, zfunc,
+    Applet, applets, chroot, chroot_init, complete, console, console_font, debug, esp, explain,
+    fonts, help, image, kexec, layouts, lock, logs, luks, measure, menu, power, report, run_hooks,
+    snapshots, unlock, zfunc,
 };
 
 const INIT: Applet = Applet {
@@ -352,6 +352,24 @@ FILESYSTEM, and 1 when no shell could be opened.
     run: chroot::run,
 };
 
+const CHROOT_INIT: Applet = Applet {
+    name: "chroot-init",
+    names: &[],
+    summary: "the process 1 of a chroot's process ID namespace (zfs-chroot)",
+    usage: "\
+Usage: zbm chroot-init
+
+The process 1 of a chroot's process ID namespace, which zfs-chroot and the
+menu's Chroot start, with its standard input a pipe that they hold while the
+chroot is open. It gives itself an empty, read-only root and no capabilities,
+collects the processes that end in the namespace, and ends on SIGTERM or
+SIGHUP, or once the pipe is closed, which ends every process of the namespace.
+As any other process it exits 1, or 0 when its standard input is at end of
+file.
+",
+    run: chroot_init::run,
+};
+
 pub(crate) const ZKEXEC: Applet = Applet {
     name: "zkexec",
     names: &[],
@@ -493,6 +511,7 @@ pub const APPLETS: &[Applet] = &[
     POWEROFF,
     FIRMWARE_SETUP,
     ZFS_CHROOT,
+    CHROOT_INIT,
     ZKEXEC,
     MOUNT_ESP,
     LOGS,
