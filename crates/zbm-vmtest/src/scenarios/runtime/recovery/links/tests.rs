@@ -3,6 +3,7 @@ use pretty_assertions::assert_eq;
 use super::*;
 use crate::expect::regex;
 use crate::scenarios::runtime::recovery::CHROOT_NOTICES;
+use crate::scenarios::runtime::recovery::namespace::tests::{SAME, SAVE};
 use crate::testing::{Step, checks, cleanup, scripted, settings};
 
 /// The question as the console shows it.
@@ -22,14 +23,14 @@ const FOLLOWED: &str = "\x1b[H\x1b[2J* tplain/crafted is mounted read-only\r\n\
 /// What the shell and the recovery shell answer in and after the chroot.
 #[derive(Clone, Copy)]
 struct Answers {
-    /// The mounts counted on `/etc` and `/etc/zfs`.
-    on_etc: &'static str,
     /// `/proc` and `/sys` counted.
     kernel_fs: &'static str,
     /// The shell's arguments.
     cmdline: &'static str,
     /// The mount over `/`.
     overmount: &'static str,
+    /// The image's mounts compared with those before the chroot.
+    same: &'static str,
     /// What is left mounted once it ended.
     left: &'static str,
     /// The filesystem's links read.
@@ -39,21 +40,21 @@ struct Answers {
 /// The answers of a chroot that mounts nothing on a link and leaves
 /// nothing mounted.
 const KEPT: Answers = Answers {
-    on_etc: "0\r\nRC=1\r\n",
     kernel_fs: "tplain/crafted / > 2\r\nRC=0\r\n",
     cmdline: "\x1b[0;33mtplain/crafted\x1b[0m / > /bin/sh RC=0\r\n",
-    overmount: "tplain/crafted / > RC=0\r\n",
+    overmount: "tplain/crafted / > mount: permission denied (are you root?)\r\nRC=255\r\n",
+    same: "RC=0\r\n",
     left: "RC=1\r\n",
     links: "/etc\r\n../../../../../../../etc/zfs\r\nRC=0\r\n",
 };
 
-/// The answers of a chroot that followed the links, and left the
-/// filesystem mounted below the mount over its `/`.
+/// The answers of a chroot that followed the links, mounted over its `/`
+/// and left the filesystem mounted below that mount, in the image.
 const BROKEN: Answers = Answers {
-    on_etc: "1\r\nRC=0\r\n",
     kernel_fs: "tplain/crafted / > 2\r\nRC=0\r\n",
     cmdline: "tplain/crafted / > /bin/busybox sh RC=0\r\n",
     overmount: "tplain/crafted / > RC=0\r\n",
+    same: "new: 71 /zfsbootmenu/environments/tplain/crafted/mnt\r\nnew: 72 /etc\r\nRC=1\r\n",
     left: "tplain/crafted /zfsbootmenu/environments/tplain/crafted/mnt zfs ro 0 0\r\n\
            tmpfs /etc tmpfs rw 0 0\r\nRC=0\r\n",
     links: "/etc\r\n../../../../../../../etc/zfs\r\nRC=0\r\n",
@@ -66,14 +67,16 @@ fn crafted_script(
     notices: &'static str,
     answers: Answers,
 ) -> Vec<Step> {
-    let mut script = vec![Step::Hear(CRAFTED_CHROOT)];
+    let mut script = vec![
+        Step::Hear(SAVE),
+        Step::Say("RC=0\r\n"),
+        Step::Hear(CRAFTED_CHROOT),
+    ];
     if let Some(question) = question {
         script.extend([Step::Say(question), Step::Keys("\r")]);
     }
     script.extend([
         Step::Say(notices),
-        Step::Hear("busybox grep -cE '^([^ ]+ ){4}/etc(/zfs)? ' /proc/1/mountinfo; echo RC=$?"),
-        Step::Say(answers.on_etc),
         Step::Hear("busybox grep -cE ' /(proc|sys) ' /proc/mounts; echo RC=$?"),
         Step::Say(answers.kernel_fs),
         Step::Hear(r"busybox tr '\0' ' ' < /proc/$$/cmdline; echo RC=$?"),
@@ -82,6 +85,8 @@ fn crafted_script(
         Step::Say(answers.overmount),
         Step::Hear("exit"),
         Step::Say("ZFS-CHROOT-RC=0\r\nzbm# "),
+        Step::Hear(SAME),
+        Step::Say(answers.same),
         Step::Hear(
             "grep -E ' /zfsbootmenu/environments/tplain/crafted/| /etc(/zfs)? ' \
              /proc/self/mounts; echo RC=$?",
@@ -120,11 +125,11 @@ const ALL_WELL: [&str; 12] = [
     "ok   - the chroot says /dev is not mounted: it is a link to ../../../../../../../etc/zfs",
     "ok   - the chroot's shell opens without /tmp and /dev",
     "ok   - the chroot does not say /tmp is mounted read/write",
-    "ok   - in the chroot, nothing is mounted on the image's /etc or /etc/zfs (1)",
     "ok   - in the chroot, /proc and /sys are mounted (0)",
     "ok   - in the chroot, the shell is /bin/sh, found inside the root (0)",
-    "ok   - in the chroot, a tmpfs mounts over its own / (0)",
+    "ok   - in the read-only chroot, a tmpfs does not mount over its own / (255)",
     "ok   - zfs-chroot tplain/crafted ends with 0 once its shell ended",
+    "ok   - after the chroot, the image's mounts are those before it (0)",
     "ok   - after the chroot, nothing is mounted below \
      /zfsbootmenu/environments/tplain/crafted, or on /etc or /etc/zfs (1)",
     "ok   - tplain/crafted's tmp is still its link to /etc (0)",
@@ -166,11 +171,11 @@ fn a_chroot_that_follows_the_links_and_leaves_its_mounts_fails() {
              ../../../../../../../etc/zfs",
             "ok   - the chroot's shell opens without /tmp and /dev",
             "FAIL - the chroot does not say /tmp is mounted read/write",
-            "FAIL - in the chroot, nothing is mounted on the image's /etc or /etc/zfs (0)",
             "ok   - in the chroot, /proc and /sys are mounted (0)",
             "FAIL - in the chroot, the shell is /bin/sh, found inside the root (0)",
-            "ok   - in the chroot, a tmpfs mounts over its own / (0)",
+            "FAIL - in the read-only chroot, a tmpfs does not mount over its own / (0)",
             "ok   - zfs-chroot tplain/crafted ends with 0 once its shell ended",
+            "FAIL - after the chroot, the image's mounts are those before it (1)",
             "FAIL - after the chroot, nothing is mounted below \
              /zfsbootmenu/environments/tplain/crafted, or on /etc or /etc/zfs (0)",
             "ok   - tplain/crafted's tmp is still its link to /etc (0)",
@@ -182,10 +187,9 @@ fn a_chroot_that_follows_the_links_and_leaves_its_mounts_fails() {
 #[test]
 fn a_chroot_without_its_kernel_s_file_systems_or_its_links_fails() {
     let answers = Answers {
-        on_etc: "busybox: /proc/1/mountinfo: No such file or directory\r\nRC=2\r\n",
         kernel_fs: "tplain/crafted / > 0\r\nRC=1\r\n",
         cmdline: "tplain/crafted / > busybox: can't open '/proc/1/cmdline'\r\nRC=1\r\n",
-        overmount: "tplain/crafted / > mount: permission denied\r\nRC=1\r\n",
+        same: "awk: cannot open /tmp/zbmtest-mounts (No such file or directory)\r\nRC=2\r\n",
         links: "readlink: /tmp/c/tmp: Invalid argument\r\nRC=1\r\n",
         ..KEPT
     };
@@ -203,11 +207,11 @@ fn a_chroot_without_its_kernel_s_file_systems_or_its_links_fails() {
              ../../../../../../../etc/zfs",
             "ok   - the chroot's shell opens without /tmp and /dev",
             "ok   - the chroot does not say /tmp is mounted read/write",
-            "FAIL - in the chroot, nothing is mounted on the image's /etc or /etc/zfs (2)",
             "FAIL - in the chroot, /proc and /sys are mounted (1)",
             "FAIL - in the chroot, the shell is /bin/sh, found inside the root (1)",
-            "FAIL - in the chroot, a tmpfs mounts over its own / (1)",
+            "ok   - in the read-only chroot, a tmpfs does not mount over its own / (255)",
             "ok   - zfs-chroot tplain/crafted ends with 0 once its shell ended",
+            "FAIL - after the chroot, the image's mounts are those before it (2)",
             "ok   - after the chroot, nothing is mounted below \
              /zfsbootmenu/environments/tplain/crafted, or on /etc or /etc/zfs (1)",
             "FAIL - tplain/crafted's tmp is still its link to /etc (1)",
@@ -221,6 +225,8 @@ fn nothing_runs_in_a_crafted_chroot_whose_shell_did_not_open() {
     let found = crafted_checks(
         "runtime-recovery-crafted-shut",
         vec![
+            Step::Hear(SAVE),
+            Step::Say("RC=0\r\n"),
             Step::Hear(CRAFTED_CHROOT),
             Step::Say(QUESTION),
             Step::Keys("\r"),
@@ -247,6 +253,8 @@ fn a_crafted_chroot_whose_prompt_is_not_seen_ends_the_run() {
     let (mut vm, guest) = scripted(
         &test,
         vec![
+            Step::Hear(SAVE),
+            Step::Say("RC=0\r\n"),
             Step::Hear(CRAFTED_CHROOT),
             Step::Say(QUESTION),
             Step::Keys("\r"),
@@ -270,6 +278,29 @@ fn a_crafted_chroot_whose_prompt_is_not_seen_ends_the_run() {
             "FAIL - the chroot's shell opens without /tmp and /dev",
             "FAIL - the chroot does not say /tmp is mounted read/write",
         ]
+    );
+    cleanup(&settings);
+}
+
+#[test]
+fn a_crafted_chroot_whose_mounts_cannot_be_saved_ends_the_run() {
+    let settings = settings("runtime-recovery-crafted-unsaved");
+    let test = Test::new(&settings, "runtime-rust-recovery").unwrap();
+    let (mut vm, guest) = scripted(
+        &test,
+        vec![
+            Step::Hear(SAVE),
+            Step::Say("sh: /tmp/zbmtest-mounts: Read-only file system\r\nRC=1\r\n"),
+        ],
+    );
+
+    let ended = crafted_chroot(&test, &mut vm);
+
+    assert!(ended.is_err());
+    assert_eq!(guest.finish(), Vec::<String>::new());
+    assert_eq!(
+        checks(&test),
+        ["FAIL - command failed: awk '{print $1, $5}' /proc/self/mountinfo > /tmp/zbmtest-mounts"]
     );
     cleanup(&settings);
 }

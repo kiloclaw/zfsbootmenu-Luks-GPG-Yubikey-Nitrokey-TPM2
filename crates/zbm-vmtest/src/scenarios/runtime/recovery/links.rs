@@ -6,16 +6,22 @@
 //! - the recovery shell's `zfs-chroot` of it, read-only after Enter at the
 //!   question, says that `/tmp` and `/dev` are not mounted, as links, and
 //!   not that `/tmp` is mounted; its shell opens all the same;
-//! - in the chroot, the image's `/proc/1/mountinfo` has nothing mounted
-//!   on `/etc` or `/etc/zfs`, `/proc` and `/sys` are mounted, and the
-//!   shell is the filesystem's `/bin/sh`, its link to `/bin/busybox`
-//!   followed inside the root;
-//! - the shell mounts a `tmpfs` over its own `/`, then `exit` ends
+//! - in the chroot, `/proc` and `/sys` are mounted, and the shell is the
+//!   filesystem's `/bin/sh`, its link to `/bin/busybox` followed inside
+//!   the root;
+//! - the shell cannot mount a `tmpfs` over its own `/`, as a read-only
+//!   chroot has no `CAP_SYS_ADMIN` (ROADMAP.md SB18), then `exit` ends
 //!   `zfs-chroot` with 0;
-//! - after it, nothing is mounted below the filesystem's path in
+//! - after it, the image's mounts are those before it, by mount ID and
+//!   mount point, nothing is mounted below the filesystem's path in
 //!   ZFSBootMenu's state, or on `/etc` or `/etc/zfs`, and the filesystem,
 //!   mounted read-only on `/tmp/c` meanwhile, still has its links `tmp`
 //!   and `dev`.
+//!
+//! The chroot's mounts are made in a mount namespace of its own, and its
+//! process 1 is ZFSBootMenu's (SB18): a mount through a link would land
+//! in the chroot's namespace alone, so what it must not reach is looked at
+//! from the image, before and after the chroot.
 //!
 //! Then the kernel searches of its child [`CRAFTED_MNT`] while it is
 //! mounted (ROADMAP.md SB19), its `mnt` leading to the image's `/etc` and
@@ -34,6 +40,7 @@
 //!   its path in ZFSBootMenu's state.
 
 use super::CHROOT_QUESTION;
+use super::namespace::{SAME_MOUNTS, SAVE_MOUNTS};
 use crate::error::Result;
 use crate::expect::SCREEN;
 use crate::record::Test;
@@ -61,37 +68,36 @@ const CRAFTED_PROMPT: &str = "screen:tplain/crafted / > ";
 /// does not match.
 const CHROOT_ENDED: &str = "screen:ZFS-CHROOT-RC=[0-9]";
 
-/// What counts the mounts on the image's `/etc` and `/etc/zfs`, the mount
-/// point being the fifth field of the image's init's `mountinfo`. The
-/// filesystem has no program but busybox, which runs each one.
-const ON_ETC: &str = "busybox grep -cE '^([^ ]+ ){4}/etc(/zfs)? ' /proc/1/mountinfo";
-
-/// What counts the chroot's `/proc` and `/sys` mounts.
+/// What counts the chroot's `/proc` and `/sys` mounts. The filesystem has
+/// no program but busybox, which runs each one.
 const KERNEL_FS: &str = "busybox grep -cE ' /(proc|sys) ' /proc/mounts";
 
 /// What prints the arguments of the chroot's shell, separated by spaces.
 pub(super) const SHELL_CMDLINE: &str = r"busybox tr '\0' ' ' < /proc/$$/cmdline";
 
-/// What mounts a `tmpfs` over the chroot's own `/`.
+/// What mounts a `tmpfs` over the chroot's own `/`, which a read-only
+/// chroot cannot.
 const OVERMOUNT: &str = "busybox mount -t tmpfs x /";
 
 /// Where ZFSBootMenu's state puts [`CRAFTED`], its mount point below it.
 pub(super) const CRAFTED_STATE: &str = "/zfsbootmenu/environments/tplain/crafted";
 
-/// The recovery shell's chroot of [`CRAFTED`]: the notices, the checks in
-/// its shell, which then mounts over its own `/`, and what is left once
-/// it ended. Enter at the question, if it is asked, keeps it read-only.
+/// The recovery shell's chroot of [`CRAFTED`]: the image's mounts saved,
+/// the notices, the checks in its shell, which then tries to mount over
+/// its own `/`, and what is left once it ended. Enter at the question, if
+/// it is asked, keeps it read-only.
 /// The notices are looked for on the screen once the shell's prompt shows
 /// below them, so that a chroot that mounts `/tmp` all the same is checked
 /// as well; nothing runs in a shell that did not open.
 ///
 /// # Errors
 ///
-/// When a step cannot be done, or the prompt does not show and
-/// `zfs-chroot` has not ended: its shell may still be open, and the steps
-/// after it would run in the chroot.
+/// When a step cannot be done, the image's mounts cannot be saved, or the
+/// prompt does not show and `zfs-chroot` has not ended: its shell may
+/// still be open, and the steps after it would run in the chroot.
 pub(super) fn crafted_chroot(test: &Test, vm: &mut Vm<'_>) -> Result<()> {
     test.step("zfs-chroot tplain/crafted: its tmp and dev link out of it");
+    vm.must(SAVE_MOUNTS)?;
     vm.sendline(CRAFTED_CHROOT)?;
     let first = vm.expect(&[CHROOT_QUESTION, CRAFTED_REFUSED, CRAFTED_PROMPT], 120);
     if matches!(first, Ok(0)) {
@@ -126,18 +132,13 @@ fn on_screen(pattern: &str) -> &str {
     pattern.strip_prefix(SCREEN).unwrap_or(pattern)
 }
 
-/// In the chroot's shell: no mount on the image's `/etc`, the kernel's
-/// file systems, the shell's name, then a `tmpfs` over `/` and `exit`.
+/// In the chroot's shell: the kernel's file systems, the shell's name, a
+/// `tmpfs` over `/` that a read-only chroot cannot mount, then `exit`.
 ///
 /// # Errors
 ///
 /// When a command does not end in time.
 fn in_the_crafted_chroot(test: &Test, vm: &mut Vm<'_>) -> Result<()> {
-    let (code, said) = vm.sh_show(ON_ETC)?;
-    test.check(
-        code == 1 && has_answer(&said, "0"),
-        &format!("in the chroot, nothing is mounted on the image's /etc or /etc/zfs ({code})"),
-    );
     let (code, said) = vm.sh_show(KERNEL_FS)?;
     test.check(
         code == 0 && has_answer(&said, "2"),
@@ -148,11 +149,11 @@ fn in_the_crafted_chroot(test: &Test, vm: &mut Vm<'_>) -> Result<()> {
         code == 0 && is_sh(&said),
         &format!("in the chroot, the shell is /bin/sh, found inside the root ({code})"),
     );
-    test.step("mount -t tmpfs x /: the shell mounts over its own root");
+    test.step("mount -t tmpfs x /: the shell tries to mount over its own root");
     let (code, _) = vm.sh_show(OVERMOUNT)?;
     test.check(
-        code == 0,
-        &format!("in the chroot, a tmpfs mounts over its own / ({code})"),
+        code != 0,
+        &format!("in the read-only chroot, a tmpfs does not mount over its own / ({code})"),
     );
     test.step("exit: back to the recovery shell");
     vm.sendline("exit")?;
@@ -164,9 +165,9 @@ fn in_the_crafted_chroot(test: &Test, vm: &mut Vm<'_>) -> Result<()> {
     Ok(())
 }
 
-/// In the recovery shell, after the chroot: nothing it mounted is left,
-/// and the filesystem, mounted read-only on `/tmp/c` meanwhile, still has
-/// its links.
+/// In the recovery shell, after the chroot: the image's mounts are those
+/// before it, nothing it mounted is left, and the filesystem, mounted
+/// read-only on `/tmp/c` meanwhile, still has its links.
 ///
 /// # Errors
 ///
@@ -174,6 +175,11 @@ fn in_the_crafted_chroot(test: &Test, vm: &mut Vm<'_>) -> Result<()> {
 /// mounted or unmounted.
 fn after_the_crafted_chroot(test: &Test, vm: &mut Vm<'_>) -> Result<()> {
     test.step("after the chroot: its mounts gone, the filesystem as it was");
+    let (code, _) = vm.sh_show(SAME_MOUNTS)?;
+    test.check(
+        code == 0,
+        &format!("after the chroot, the image's mounts are those before it ({code})"),
+    );
     let (code, _) = vm.sh_show(&format!(
         "grep -E ' {CRAFTED_STATE}/| /etc(/zfs)? ' /proc/self/mounts"
     ))?;
@@ -319,7 +325,7 @@ fn after_the_searches(test: &Test, vm: &mut Vm<'_>) -> Result<()> {
 
 /// Whether a line of `said`, the chroot shell's prompt left out, is
 /// `answer`.
-fn has_answer(said: &str, answer: &str) -> bool {
+pub(super) fn has_answer(said: &str, answer: &str) -> bool {
     said.lines().any(|line| after_prompt(line).trim() == answer)
 }
 
@@ -335,7 +341,7 @@ pub(super) fn is_sh(said: &str) -> bool {
 
 /// `line` after the chroot shell's prompt, which ends with `> `: the whole
 /// line where it has none.
-fn after_prompt(line: &str) -> &str {
+pub(super) fn after_prompt(line: &str) -> &str {
     line.rsplit_once("> ").map_or(line, |(_, after)| after)
 }
 

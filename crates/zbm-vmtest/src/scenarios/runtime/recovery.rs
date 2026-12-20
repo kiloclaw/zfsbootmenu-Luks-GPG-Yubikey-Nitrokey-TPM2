@@ -9,6 +9,9 @@
 //!   The environment is not encrypted: no key is loaded;
 //! - the menu's Recovery Tools list no Firmware Setup, which a BIOS cannot
 //!   open, but Reboot and Power Off;
+//! - after the menu's chroot, in the recovery shell the menu then opens,
+//!   every thread of ZFSBootMenu is in the image's mount namespace
+//!   ([`namespace`]);
 //! - in the recovery shell, `firmware-setup` says why and exits 1;
 //!   `reboot --help`, `poweroff --help` and `shutdown --help` print the
 //!   usages of `zbm`'s `reboot` and `poweroff`, through the image's links,
@@ -43,9 +46,12 @@
 //!   environment's `/bin/sh` (its link to `/bin/busybox` followed inside
 //!   the root), reads the environment's `/etc/os-release`, and `exit` is
 //!   back in the recovery shell, `zfs-chroot` ending with 0;
+//! - its `zfs-chroot tplain/ROOT/be` again, read-only: the chroot's
+//!   process 1, its capabilities, and a process its shell leaves behind,
+//!   gone once it ended ([`namespace`]);
 //! - the shell's `zfs-chroot tplain/crafted`, whose `tmp` and `dev` link
-//!   out of it: neither is mounted, and the shell's mount over its own `/`
-//!   leaves nothing mounted once it ended ([`links`]);
+//!   out of it: neither is mounted, the shell cannot mount over its own
+//!   `/`, and the image's mounts are those before it ([`links`]);
 //! - the kernel searches of its child `tplain/crafted/mnt` while the
 //!   hook library's mount of it is up: the library's search and `zkexec`'s,
 //!   whose boot finds the files it names missing and whose prompt Enter
@@ -63,6 +69,9 @@
 //!   it mounts the machine's FAT disk `esp` read/write at
 //!   `/mnt/virtio-esp`, prints that, and leaves it mounted; asked again, it
 //!   prints where the disk is mounted already;
+//! - its `zfs-chroot tplain/ROOT/be` read/write, which imports `tplain`
+//!   read/write, with the image's `/dev` shared meanwhile: no mount of
+//!   the chroot reaches the image ([`namespace`]);
 //! - last, the shell's `zkexec tplain/ROOT/be vmlinuz-KVER
 //!   initramfs-KVER.img`, which is `zbm`'s: it boots the environment's
 //!   kernel by its files through the menu's boot, which the boot
@@ -82,6 +91,7 @@ use crate::vm::Vm;
 
 mod boot_files;
 mod links;
+mod namespace;
 
 /// The title of the menu's Recovery Tools.
 const TOOLS: &str = "screen:RECOVERY TOOLS";
@@ -136,6 +146,7 @@ pub(super) fn run(test: &Test) -> Result<()> {
     super::escape_countdown(&mut vm)?;
     menu_chroot(test, &mut vm, Duration::from_secs(2))?;
     tools_to_shell(test, &mut vm, Duration::from_secs(2))?;
+    namespace::after_the_menu_s_chroot(test, &mut vm)?;
     shell_tools(test, &mut vm)?;
     logs(test, &mut vm)?;
     help(test, &mut vm)?;
@@ -145,10 +156,12 @@ pub(super) fn run(test: &Test) -> Result<()> {
     completion(test, &mut vm)?;
     vm.sendline(SHELL_CHROOT)?;
     in_the_shell_s_chroot(test, &mut vm)?;
+    namespace::read_only(test, &mut vm)?;
     links::crafted_chroot(test, &mut vm)?;
     links::crafted_mnt(test, &mut vm)?;
     boot_files::crafted_boot(test, &mut vm)?;
     mount_esp(test, &mut vm)?;
+    namespace::read_write(test, &mut vm)?;
     boot_by_files(test, &mut vm, &kver)?;
     vm.kill();
     Ok(())
