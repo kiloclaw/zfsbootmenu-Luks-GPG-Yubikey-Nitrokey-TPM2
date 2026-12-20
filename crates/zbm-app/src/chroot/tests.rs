@@ -3,13 +3,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pretty_assertions::assert_eq;
 use zbm_platform::{Output, Status};
-use zbm_testkit::fakes::FakeSystem;
+use zbm_testkit::fakes::{FakeSystem, NamespaceEvent};
 
 use super::*;
 use crate::auth::Lock;
 
+mod copies;
 mod links;
 mod menu;
+mod namespace;
 mod resolv;
 mod root;
 
@@ -97,18 +99,37 @@ fn ran(fake: &FakeSystem) -> Vec<String> {
         .collect()
 }
 
-/// Whether every mount of `lines` is unmounted after it.
-fn is_all_unmounted(lines: &[String]) -> bool {
-    let mounted = lines
-        .iter()
-        .filter(|line| line.starts_with("mount") && !line.contains("remount"))
-        .count();
-    let unmounted = lines
-        .iter()
-        .filter(|line| line.starts_with("umount"))
-        .count();
-    // The root's recursive unmount takes the root alone.
-    mounted == unmounted
+/// Whether nothing on `fake` was unmounted, and the one mount namespace
+/// made, after the probe, has ended: its end takes the chroot's mounts.
+fn nothing_left_but_the_namespace_end(fake: &FakeSystem) -> bool {
+    let unmounted = ran(fake).iter().any(|line| line.starts_with("umount"));
+    let events = fake.processes.namespace_events();
+    let made = [NamespaceEvent::Probed(false), NamespaceEvent::Entered];
+    let ended = events == [&made[..], &[NamespaceEvent::Ended]].concat();
+    !unmounted && ended && !fake.processes.in_namespace()
+}
+
+/// Makes `fake`'s runner record in `seen` each command line that starts
+/// with one of `starts`, with whether the mount namespace was entered as
+/// it ran.
+fn in_namespace_at(
+    fake: &FakeSystem,
+    starts: &[&str],
+) -> Arc<std::sync::Mutex<Vec<(String, bool)>>> {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (record, processes) = (Arc::clone(&seen), fake.processes.clone());
+    let starts: Vec<String> = starts.iter().map(|start| (*start).to_owned()).collect();
+    fake.runner.first(move |command| {
+        let line = command.display();
+        if starts.iter().any(|start| line.starts_with(start)) {
+            record
+                .lock()
+                .unwrap()
+                .push((line, processes.in_namespace()));
+        }
+        None
+    });
+    seen
 }
 
 /// Whether the question was asked on `fake`'s console.
@@ -280,49 +301,55 @@ fn legacy_mounts() -> Vec<String> {
 
 #[test]
 fn the_mounts_run_in_the_legacy_order() {
-    let fake = mounting();
-    // What the console and the runner saw, in order.
+    // The question is asked: the namespace is entered after it.
+    let fake = machine("on");
+    fake.files.dir(format!("{MP}/dev/pts"));
+    // What the console and the runner saw, in order, and whether the
+    // namespace was entered then.
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let screens = Arc::clone(&seen);
-    fake.console
-        .on_screen(move |screen| screens.lock().unwrap().push(format!("{screen:?}")));
-    let mounts = Arc::clone(&seen);
+    let (screens, processes) = (Arc::clone(&seen), fake.processes.clone());
+    fake.console.on_screen(move |screen| {
+        let entered = processes.in_namespace();
+        screens
+            .lock()
+            .unwrap()
+            .push((format!("{screen:?}"), entered));
+    });
+    let (mounts, processes) = (Arc::clone(&seen), fake.processes.clone());
     fake.runner.on(move |command| {
         let line = command.display();
-        if line.starts_with("mount ") {
-            mounts.lock().unwrap().push(line);
+        if line.starts_with("mount ") || line.starts_with("/bin/") {
+            mounts
+                .lock()
+                .unwrap()
+                .push((line, processes.in_namespace()));
         }
         None
     });
     open_on(&fake, "tank/ROOT/be").unwrap();
+    let mut expected = legacy_mounts();
+    expected[0] = format!("mount -o zfsutil,ro -t zfs tank/ROOT/be {MP}");
     let lines = ran(&fake);
-    assert_eq!(lines[..6], legacy_mounts());
+    assert_eq!(lines[..6], expected);
     assert_eq!(lines[6..8], ["/bin/sh -c exit 0", "/bin/sh"]);
-    // The screen is cleared, with the cursor on, before the first mount.
+    // The screen is cleared, with the cursor on, after the question and
+    // before the namespace; every mount and shell runs in it.
     let seen = seen.lock().unwrap();
-    assert_eq!(seen[..3], ["Clear", "ShowCursor", &legacy_mounts()[0]]);
-    let shown = decolorize(&fake.console.output_text());
-    assert_eq!(
-        shown,
-        "* tank/ROOT/be is mounted read/write\n* /tmp is mounted read/write\n\n"
+    let screens = [
+        ("Clear".to_owned(), false),
+        ("ShowCursor".to_owned(), false),
+    ];
+    let at = seen.windows(2).rposition(|pair| pair == screens).unwrap();
+    assert_eq!(seen[at + 2], (expected[0].clone(), true));
+    assert!(
+        seen[at + 2..].iter().all(|(_, entered)| *entered),
+        "{seen:#?}"
     );
-}
-
-#[test]
-fn everything_is_unmounted_in_reverse_and_the_root_recursively() {
-    let fake = mounting();
-    open_on(&fake, "tank/ROOT/be").unwrap();
-    let lines = ran(&fake);
-    assert_eq!(
-        lines[8..],
-        [
-            format!("umount {MP}/dev/pts"),
-            format!("umount {MP}/dev"),
-            format!("umount {MP}/sys"),
-            format!("umount {MP}/proc"),
-            format!("umount {MP}/tmp"),
-            format!("umount -R {MP}"),
-        ]
+    assert!(is_asked(&fake));
+    let shown = decolorize(&fake.console.output_text());
+    assert!(
+        shown.ends_with("* tank/ROOT/be is mounted read-only\n* /tmp is mounted read/write\n\n"),
+        "{shown}"
     );
 }
 
@@ -335,7 +362,7 @@ fn devpts_is_mounted_only_where_the_dev_bind_has_dev_pts() {
         !lines.iter().any(|line| line.contains("devpts")),
         "{lines:?}"
     );
-    assert!(is_all_unmounted(&lines), "{lines:#?}");
+    assert!(nothing_left_but_the_namespace_end(&without), "{lines:#?}");
 
     let with = mounting();
     open_on(&with, "tank/ROOT/be").unwrap();
@@ -378,18 +405,26 @@ fn on_efi_the_host_efivars_follow_the_mode_and_go_back_to_read_only() {
     for (readonly, mode, said) in [("off", "rw", "read/write"), ("on", "ro", "read-only")] {
         let fake = machine(readonly);
         efi(&fake);
+        let host = "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o";
+        let seen = in_namespace_at(&fake, &[host]);
         open_on(&fake, "tank/ROOT/be").unwrap();
         let lines = ran(&fake);
-        let host = "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o";
         let inside = format!("{MP}/sys/firmware/efi/efivars");
         let efivarfs = [
             format!("{host} remount,{mode}"),
             format!("mount -t efivarfs efivarfs {inside} -o {mode}"),
         ];
         assert_eq!(lines[5..7], efivarfs, "{lines:#?}");
-        assert!(lines.contains(&format!("umount {inside}")));
         assert_eq!(lines.last(), Some(&format!("{host} remount,ro")));
-        assert_eq!(lines[lines.len() - 2], format!("umount -R {MP}"));
+        assert_eq!(lines[lines.len() - 2], "/bin/sh");
+        // Remounted in the namespace, and set back once it ended.
+        let host_lines = [
+            (format!("{host} remount,{mode}"), true),
+            (format!("{host} remount,ro"), false),
+        ];
+        assert_eq!(seen.lock().unwrap()[..], host_lines);
+        let events = fake.processes.namespace_events();
+        assert_eq!(events.last(), Some(&NamespaceEvent::Ended));
         let shown = decolorize(&fake.console.output_text());
         assert!(
             shown.contains(&format!("* efivarfs is mounted {said}\n")),
@@ -440,19 +475,21 @@ fn on_bios_no_efivarfs_is_touched() {
 }
 
 #[test]
-fn on_efi_an_efivarfs_not_mounted_is_mounted_in_the_mode_and_left_read_only() {
+fn on_efi_an_efivarfs_not_mounted_on_the_host_is_mounted_in_the_chroot_alone() {
+    // It is the only one, and it ends with the namespace.
     let fake = machine("on");
     fake.files.dir("/sys/firmware/efi");
     open_on(&fake, "tank/ROOT/be").unwrap();
     let lines = ran(&fake);
-    let host = "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o";
     let inside = format!("{MP}/sys/firmware/efi/efivars");
-    let efivarfs = [
-        format!("{host} ro"),
-        format!("mount -t efivarfs efivarfs {inside} -o ro"),
-    ];
-    assert_eq!(lines[5..7], efivarfs, "{lines:#?}");
-    assert_eq!(lines.last(), Some(&format!("{host} remount,ro")));
+    let efivarfs = format!("mount -t efivarfs efivarfs {inside} -o ro");
+    assert_eq!(lines[5], efivarfs, "{lines:#?}");
+    let host = "mount -t efivarfs efivarfs /sys/firmware/efi/efivars";
+    assert!(
+        !lines.iter().any(|line| line.starts_with(host)),
+        "{lines:#?}"
+    );
+    assert_eq!(lines.last().map(String::as_str), Some("/bin/sh"));
     let shown = decolorize(&fake.console.output_text());
     assert!(
         shown.contains("* efivarfs is mounted read-only\n"),
@@ -486,20 +523,25 @@ fn the_first_shell_that_runs_in_the_chroot_is_taken() {
 
 #[test]
 fn no_shell_is_an_error_and_leaves_nothing_mounted() {
+    // On EFI: the host's efivarfs is set back after the namespace ended,
+    // as after a shell.
     let fake = machine("off");
+    efi(&fake);
+    let host = "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o remount,ro";
+    let seen = in_namespace_at(&fake, &[host]);
     fake.runner.respond("/bin/sh -c exit 0", 127, "");
     let error = open_on(&fake, "tank/ROOT/be").unwrap_err();
     assert_eq!(
         error.to_string(),
         "unable to test execute a shell in tank/ROOT/be"
     );
-    let lines = ran(&fake);
-    assert!(is_all_unmounted(&lines), "{lines:#?}");
     assert!(
-        lines
-            .last()
-            .is_some_and(|line| line.starts_with("umount -R"))
+        nothing_left_but_the_namespace_end(&fake),
+        "{:#?}",
+        ran(&fake)
     );
+    assert_eq!(seen.lock().unwrap()[..], [(host.to_owned(), false)]);
+    assert_eq!(ran(&fake).last().map(String::as_str), Some(host));
     // Nothing is said of what was mounted.
     assert!(!fake.console.output_text().contains("is mounted"));
 
@@ -521,7 +563,7 @@ fn no_shell_is_an_error_and_leaves_nothing_mounted() {
         .filter(|line| line.starts_with("/bin/"))
         .count();
     assert_eq!(shells, 1, "{lines:#?}");
-    assert!(is_all_unmounted(&lines), "{lines:#?}");
+    assert!(nothing_left_but_the_namespace_end(&fake), "{lines:#?}");
 }
 
 #[test]
@@ -535,6 +577,7 @@ fn a_filesystem_that_does_not_mount_opens_nothing() {
     let error = open_on(&fake, "tank/ROOT/be").unwrap_err();
     assert_eq!(error.to_string(), "failed to mount tank/ROOT/be");
     assert_eq!(ran(&fake).len(), 1, "{:?}", ran(&fake));
+    assert!(nothing_left_but_the_namespace_end(&fake));
 }
 
 /// Strips the colours of `text`.

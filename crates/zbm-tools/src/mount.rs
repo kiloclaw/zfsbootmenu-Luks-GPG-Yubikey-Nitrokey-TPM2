@@ -278,13 +278,23 @@ impl<'a> Mount<'a> {
         }
     }
 
-    /// Unmounts `path`: `umount2(2)`, or `umount PATH` with its output where
-    /// `output` says; whether it succeeded.
+    /// Unmounts `path`: `umount2(2)`, which does not follow a link at its
+    /// last name, or `umount PATH` with its output where `output` says;
+    /// whether it succeeded. `umount` would follow that link, so it does not
+    /// run for a `path` that is one.
     pub fn unmount(self, path: &Path, output: Shown) -> bool {
-        match self.files.unmount(path) {
+        let error = match self.files.unmount(path) {
             Ok(()) => return true,
-            Err(error) => log_fallback("umount", path, &error),
+            Err(error) => error,
+        };
+        if self.files.read_link(path).is_ok() {
+            zbm_trace::warn!(
+                "not unmounting {target}: it is a symbolic link";
+                target = %path.display()
+            );
+            return false;
         }
+        log_fallback("umount", path, &error);
         let command = Command::new("umount").arg(path);
         shell_code(&self.runner.run(&shown(command, output))) == 0
     }
@@ -295,22 +305,6 @@ impl<'a> Mount<'a> {
         let command = Command::new("umount").arg("-R").arg(path);
         shell_code(&self.runner.run(&shown(command, Shown::Hidden))) == 0
     }
-
-    /// Detaches the topmost mount on `path`, with everything on and below
-    /// it, busy or not, quietly (`umount -l PATH`): it leaves the namespace
-    /// at once, and the file system is unmounted once nothing uses it.
-    ///
-    /// # Errors
-    ///
-    /// The exit status of `umount` when it failed, 126 when it could not
-    /// start.
-    pub fn unmount_lazy(self, path: &Path) -> Result<(), i32> {
-        let command = Command::new("umount").arg("-l").arg(path);
-        match shell_code(&self.runner.run(&shown(command, Shown::Hidden))) {
-            0 => Ok(()),
-            code => Err(code),
-        }
-    }
 }
 
 /// A file system mounted on a path, which unmounts it when dropped, so that
@@ -320,8 +314,6 @@ pub struct Mounted<'a> {
     mount: Mount<'a>,
     path: PathBuf,
     output: Shown,
-    /// Whether unmounting it unmounts everything below it too.
-    recursive: bool,
     /// Whether dropping it unmounts it.
     armed: bool,
 }
@@ -333,7 +325,6 @@ impl<'a> Mounted<'a> {
             mount,
             path: path.to_path_buf(),
             output: Shown::Console,
-            recursive: false,
             armed: true,
         }
     }
@@ -357,22 +348,10 @@ impl<'a> Mounted<'a> {
         self
     }
 
-    /// The same mount, which unmounting unmounts with everything mounted
-    /// below it, quietly ([`Mount::unmount_recursive`]), as the root of a
-    /// chroot, where the user may have mounted more.
-    pub fn recursive(mut self) -> Mounted<'a> {
-        self.recursive = true;
-        self
-    }
-
     /// Unmounts it now; whether that succeeded.
     pub fn unmount(mut self) -> bool {
         self.armed = false;
-        if self.recursive {
-            self.mount.unmount_recursive(&self.path)
-        } else {
-            self.mount.unmount(&self.path, self.output)
-        }
+        self.mount.unmount(&self.path, self.output)
     }
 
     /// Leaves it mounted, for code that unmounts it later, such as the
@@ -385,9 +364,7 @@ impl<'a> Mounted<'a> {
 
 impl Drop for Mounted<'_> {
     fn drop(&mut self) {
-        if self.armed && self.recursive {
-            let _ = self.mount.unmount_recursive(&self.path);
-        } else if self.armed {
+        if self.armed {
             let _ = self.mount.unmount(&self.path, self.output);
         }
     }

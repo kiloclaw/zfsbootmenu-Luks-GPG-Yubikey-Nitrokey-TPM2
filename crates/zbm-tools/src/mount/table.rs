@@ -18,6 +18,8 @@ pub struct Listed {
     /// The mount ID, its first field, which the kernel gives to another
     /// mount once this one is gone.
     pub id: u64,
+    /// The mount ID of the mount it is on, its second field.
+    pub parent: u64,
     /// The directory of the filesystem that is mounted, its fourth field.
     pub root: Vec<u8>,
     /// The mount point, its fifth field.
@@ -30,16 +32,6 @@ pub struct Listed {
     pub source: Vec<u8>,
 }
 
-impl Listed {
-    /// Whether this is another mount of the same directory of the same
-    /// filesystem as `other`.
-    #[must_use]
-    pub fn is_mounted_as(&self, other: &Listed) -> bool {
-        self.id != other.id
-            && (&self.root, &self.kind, &self.source) == (&other.root, &other.kind, &other.source)
-    }
-}
-
 /// The mounts of `table`, the kernel's mountinfo. Fields are split at
 /// spaces alone, as the kernel writes them, so that any other byte of a
 /// field stays in it. A line without a mount point is skipped.
@@ -48,12 +40,15 @@ pub fn mounts(table: &[u8]) -> impl Iterator<Item = Listed> + '_ {
         let mut fields = line
             .split(|&byte| byte == b' ')
             .filter(|field| !field.is_empty());
-        let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-        let root = fields.nth(2)?;
+        let mut number = || std::str::from_utf8(fields.next()?).ok()?.parse().ok();
+        let id = number()?;
+        let parent = number()?;
+        let root = fields.nth(1)?;
         let point = fields.next()?;
         let mut described = fields.skip_while(|field| *field != b"-").skip(1);
         Some(Listed {
             id,
+            parent,
             root: unescaped(root),
             point: unescaped(point),
             kind: described.next().map(unescaped).unwrap_or_default(),

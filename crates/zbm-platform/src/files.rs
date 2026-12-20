@@ -330,8 +330,10 @@ pub trait Files: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    /// Unmounts `target` with the `umount2(2)` system call. Only the real
-    /// files do; the others refuse, and the caller runs `umount` instead.
+    /// Unmounts `target` with the `umount2(2)` system call. A last name of
+    /// `target` that is a symbolic link is not followed (`UMOUNT_NOFOLLOW`).
+    /// Only the real files do; the others refuse, and the caller runs
+    /// `umount` instead.
     ///
     /// # Errors
     ///
@@ -400,7 +402,7 @@ impl Files for RealFiles {
     }
 
     fn unmount(&self, target: &Path) -> io::Result<()> {
-        rustix::mount::unmount(target, rustix::mount::UnmountFlags::empty())?;
+        rustix::mount::unmount(target, rustix::mount::UnmountFlags::NOFOLLOW)?;
         Ok(())
     }
 

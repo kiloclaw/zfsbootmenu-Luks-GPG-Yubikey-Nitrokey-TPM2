@@ -182,6 +182,24 @@ fn links_resolve_like_readlink() {
     // Removing a link removes the link, not its target.
     files.remove_file(&path("/pool/link")).unwrap();
     assert!(files.exists(&path("/pool/keys/key.bin")));
+    // An unmount or detach of a link is made and refused, as
+    // `UMOUNT_NOFOLLOW` makes the kernel refuse it; the link's target is
+    // not unmounted.
+    files.mount_calls(true);
+    for call in [Files::unmount, Files::detach] {
+        let error = call(&files, &path("/pool/dirlink")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        call(&files, &path("/pool/keys")).unwrap();
+    }
+    assert_eq!(
+        files.mounts_made(),
+        [
+            "umount /pool/dirlink",
+            "umount /pool/keys",
+            "detach /pool/dirlink",
+            "detach /pool/keys"
+        ]
+    );
 }
 
 #[test]

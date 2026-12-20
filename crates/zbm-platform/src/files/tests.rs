@@ -189,7 +189,7 @@ fn the_mount_system_calls_report_their_errors() {
 }
 
 #[test]
-fn a_mount_is_detached_by_its_path_and_not_through_a_link() {
+fn a_mount_is_unmounted_and_detached_by_its_path_and_not_through_a_link() {
     let dir = TempDir::new("zbm-files");
     let point = dir.join("point");
     std::fs::create_dir(&point).unwrap();
@@ -208,14 +208,23 @@ fn a_mount_is_detached_by_its_path_and_not_through_a_link() {
                 return assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
             }
         };
-        let mounted = std::process::Command::new("mount")
-            .args(["-t", "tmpfs", "tmpfs"])
-            .arg(&point)
-            .status()
-            .unwrap();
-        assert!(mounted.success());
-        assert!(listed(&point));
+        let mount = || {
+            let mounted = std::process::Command::new("mount")
+                .args(["-t", "tmpfs", "tmpfs"])
+                .arg(&point)
+                .status()
+                .unwrap();
+            assert!(mounted.success());
+            assert!(listed(&point));
+        };
+        mount();
         // `EINVAL`: the link itself is no mount point.
+        let error = RealFiles.unmount(&dir.join("link")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(22), "{error}");
+        assert!(listed(&point));
+        RealFiles.unmount(&point).unwrap();
+        assert!(!listed(&point));
+        mount();
         let error = RealFiles.detach(&dir.join("link")).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(22), "{error}");
         assert!(listed(&point));

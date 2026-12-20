@@ -138,7 +138,10 @@ fn the_menu_s_chroot_binds_the_image_s_resolv_conf() {
             format!("mount -o remount,bind,ro {target}"),
         ]
     );
-    assert!(lines.contains(&format!("umount {target}")), "{lines:#?}");
+    assert!(
+        !lines.iter().any(|line| line.starts_with("umount")),
+        "{lines:#?}"
+    );
 }
 
 #[test]

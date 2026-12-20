@@ -47,3 +47,21 @@ fn a_worker_runs_outside_any_span_of_a_thread_without_one() {
     .unwrap();
     assert!(worker.join().unwrap());
 }
+
+#[test]
+fn a_worker_of_a_stranded_thread_is_stranded_too() {
+    let worker = spawn_traced("free", MountNamespace::is_stranded).unwrap();
+    assert!(!worker.join().unwrap());
+    let stranded = spawn_traced("stranded", || {
+        MountNamespace::mark_stranded();
+        let worker = spawn_traced("worker", MountNamespace::is_stranded).unwrap();
+        let scoped = std::thread::scope(|scope| {
+            spawn_scoped_traced(scope, MountNamespace::is_stranded)
+                .join()
+                .unwrap()
+        });
+        (worker.join().unwrap(), scoped)
+    })
+    .unwrap();
+    assert_eq!(stranded.join().unwrap(), (true, true));
+}

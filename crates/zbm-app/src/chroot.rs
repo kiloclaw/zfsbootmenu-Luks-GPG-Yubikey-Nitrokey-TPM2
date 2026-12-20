@@ -7,28 +7,38 @@
 //! on a path that passes through none and through no other mount (SB16);
 //! and the first shell that runs there, which the shell's gate opens
 //! (ADR 0010).
+//!
+//! The mounts are made in a mount namespace of the calling thread's own,
+//! whose mounts reach no other namespace and receive none (SB18), after
+//! the copies of ZFSBootMenu's mounts that pin a filesystem are detached
+//! from it (`copies`). Nothing is unmounted by a path: the thread goes
+//! back to ZFSBootMenu's namespace after the shell, and the chroot's
+//! namespace ends, with every mount in it whatever the shell did to its
+//! paths, once the last process in it ends. A process the shell leaves
+//! running keeps it, and the filesystem mounted.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zbm_boot::BootSettings;
 use zbm_bootenv::{BootEnvError, Noise};
 use zbm_platform::console::{Console, Screen};
 use zbm_platform::interaction::{Interaction, PromptRequest, Subject};
+use zbm_platform::process::ChrootNamespace;
 use zbm_platform::{Context, Files, System};
 use zbm_pool::writable;
 use zbm_state::State;
 use zbm_tools::console::{ConsoleInteraction, colorize};
 use zbm_tools::mount::inside::InRoot;
-use zbm_tools::mount::{HostEfivars, Mount, Mounted};
+use zbm_tools::mount::{HostEfivars, Mount};
 use zbm_tools::programs::Chroot;
 use zbm_types::{Answer, FilesystemName, Printable, RetryDelay};
 
 use crate::auth::{self, Authority};
 
+mod copies;
 mod kernel;
 mod resolv;
-mod root;
 
 /// How long the question waits, in seconds, before the chroot stays
 /// read-only.
@@ -46,6 +56,10 @@ pub enum ChrootError {
     /// person gave none, or a wrong one.
     #[error(transparent)]
     Key(#[from] BootEnvError),
+    /// The chroot's mount namespace could not be made. When the check
+    /// before the question fails, nothing was asked, imported or mounted.
+    #[error("unable to make a mount namespace for the chroot")]
+    Namespace(#[source] io::Error),
     /// The filesystem could not be mounted.
     #[error("failed to mount {0}")]
     Mount(FilesystemName),
@@ -57,27 +71,20 @@ pub enum ChrootError {
     Start(#[from] io::Error),
 }
 
-/// What a chroot has mounted, which dropping it unmounts: the kernel's
-/// file systems and the name servers below the root in reverse, each by
-/// its path where no name on it is a symbolic link now, then the root with
-/// everything below it, and while its mount ID is still on its path, what
-/// is on it, lazily ([`root::Root::tear_down`]); then the host's
-/// `efivarfs`, set back to read-only. Nothing is unmounted by a path where
-/// a link or a mount has appeared on the root's way since it was mounted,
-/// another root of its filesystem is on it, or it is gone
-/// ([`root::Root::why_left`]): the mounts are left then, with a warning.
+/// What a chroot holds until it is dropped, in the order dropped: the
+/// mount namespace its mounts are in, whose end moves the thread back to
+/// ZFSBootMenu's namespace, the mounts going with the namespace once no
+/// process is left in it; then the host's `efivarfs`, set back to
+/// read-only there. Every mount is left as soon as it is made: none is
+/// unmounted by its path.
 struct Mounts<'a> {
-    /// The name servers and the kernel's file systems below the root, in
-    /// the order mounted.
-    below: Vec<Mounted<'a>>,
-    /// Where the filesystem is mounted, and how the teardown finds it.
-    place: root::Root,
-    /// The filesystem, unmounted with everything below it, until dropped.
-    root: Option<Mounted<'a>>,
-    /// How the root is detached where `umount -R` left it.
-    mount: Mount<'a>,
-    /// The host's `efivarfs`, in the chroot's mode until dropped.
+    /// The mount namespace of the chroot's mounts, which ends first.
+    _namespace: Box<dyn ChrootNamespace + 'a>,
+    /// The host's `efivarfs`, in the chroot's mode until dropped, after
+    /// the namespace ended.
     host: Option<HostEfivars<'a>>,
+    /// Where the filesystem is mounted.
+    at: PathBuf,
     /// What is mounted how, or why it is not, for the person.
     notices: Vec<String>,
     /// Where the paths below the root are looked at.
@@ -86,43 +93,11 @@ struct Mounts<'a> {
     tmp: bool,
 }
 
-impl Drop for Mounts<'_> {
-    fn drop(&mut self) {
-        if let Some(why) = self.place.why_left(self.files) {
-            let left = self.below.drain(..).chain(self.root.take());
-            left.for_each(|mounted| drop(mounted.leave()));
-            let path = self.place.at().display();
-            tracing::warn!(%path, why, "the chroot's mounts are left");
-            return;
-        }
-        while let Some(mounted) = self.below.pop() {
-            unmount_below(self.files, self.place.at(), mounted);
-        }
-        if let Some(root) = self.root.take() {
-            self.place.tear_down(self.mount, self.files, root);
-        }
-    }
-}
-
-/// Unmounts `mounted`, below the root at `at`, by its path where nothing
-/// is in the way ([`obstacle`]); leaves it otherwise, with a warning, to
-/// the root's recursive unmount.
-fn unmount_below(files: &dyn Files, at: &Path, mounted: Mounted<'_>) {
-    match obstacle(files, at, mounted.path()) {
-        None => drop(mounted),
-        Some(why) => {
-            let path = mounted.leave();
-            tracing::warn!(path = %path.display(), why, "left mounted for the root's unmount");
-        }
-    }
-}
-
-/// Why nothing is to be mounted on `path`, or unmounted by it, in the
-/// chroot whose root is mounted at `at`: it is not below `at`, or has
-/// `..`, or a name on its way below `at` is a symbolic link, or could not
-/// be read ([`InRoot::first_link`]). `None` when nothing is in the way: a
-/// missing name, or one that is no directory, makes the mount or the
-/// unmount fail by itself.
+/// Why nothing is to be mounted on `path` in the chroot whose root is
+/// mounted at `at`: it is not below `at`, or has `..`, or a name on its
+/// way below `at` is a symbolic link, or could not be read
+/// ([`InRoot::first_link`]). `None` when nothing is in the way: a missing
+/// name, or one that is no directory, makes the mount fail by itself.
 fn obstacle(files: &dyn Files, at: &Path, path: &Path) -> Option<String> {
     let Some(names) = path.strip_prefix(at).ok().and_then(InRoot::new) else {
         return Some(format!("{} is not below the root", path.display()));
@@ -141,12 +116,12 @@ fn obstacle(files: &dyn Files, at: &Path, path: &Path) -> Option<String> {
     }
 }
 
-/// A chroot made ready: its shell, and what it mounted, which dropping
-/// it unmounts.
+/// A chroot made ready: its shell, and its mount namespace, which
+/// dropping it ends.
 pub(crate) struct Prepared<'a> {
     /// The chroot and the shell that runs there.
     chroot: Chroot,
-    /// What it mounted, held until it is dropped.
+    /// Its namespace and the host's `efivarfs`, held until it is dropped.
     _mounts: Mounts<'a>,
 }
 
@@ -162,14 +137,18 @@ impl AsRef<Chroot> for Prepared<'_> {
 /// legacy `zfs-chroot`, asking on the console whether to import a
 /// read-only pool read/write and for a locked key, with the key hooks and
 /// the import policy of `settings`; then runs its shell
-/// through the shell's gate until it ends. The mounts are undone and the
-/// proof forgotten after. The shell's exit status.
+/// through the shell's gate until it ends. The namespace of its mounts
+/// ends and the proof is forgotten after. The shell's exit status.
 ///
 /// # Errors
 ///
-/// [`ChrootError::Refused`] without authority, before anything is
-/// imported or mounted, and the other [`ChrootError`]s when no shell
-/// started, with nothing left mounted.
+/// [`ChrootError::Refused`] without authority, and
+/// [`ChrootError::Namespace`] when the check that a mount namespace can be
+/// made fails, both before anything is asked, imported or mounted; the
+/// other [`ChrootError`]s, and [`ChrootError::Namespace`] when the
+/// namespace itself cannot be made after the question, when no shell
+/// started: the pool may be imported read/write then, and the namespace
+/// has ended.
 pub fn open(
     system: &System<'_>,
     state: &State<'_>,
@@ -186,14 +165,19 @@ pub fn open(
 }
 
 /// Prepares a chroot of `fs` on the machine of `system`, whose ports
-/// `context` holds, in the order of the legacy `zfs-chroot`: the question
-/// and the key ([`ask_and_unlock`]), asked on the console, never answered
-/// by a default; a clear screen with the cursor on; the mounts
-/// ([`mount`]); and the shell ([`find_shell`]).
+/// `context` holds, in the order of the legacy `zfs-chroot`: a check that
+/// the calling thread can make a mount namespace; the question and the key
+/// ([`ask_and_unlock`]), asked on the console, never answered by a
+/// default, in ZFSBootMenu's own namespace, whose mounts a read/write
+/// import of the pool must see; a clear screen with the cursor on; the
+/// thread's own
+/// mount namespace, from which the copies that pin a filesystem are
+/// detached ([`copies::detach`]); the mounts there ([`mount`]); and the
+/// shell ([`find_shell`]).
 ///
 /// # Errors
 ///
-/// Why no shell can run there; nothing is left mounted then.
+/// Why no shell can run there; the namespace has ended then.
 pub(crate) fn prepare<'c>(
     system: &System<'_>,
     context: &'c Context<'_>,
@@ -201,11 +185,19 @@ pub(crate) fn prepare<'c>(
     settings: &BootSettings,
     fs: &FilesystemName,
 ) -> Result<Prepared<'c>, ChrootError> {
+    let processes = context.processes();
+    processes
+        .probe_namespaces(false)
+        .map_err(ChrootError::Namespace)?;
     let interaction = ConsoleInteraction::new(*system);
     let writable = ask_and_unlock(context, &interaction, state, settings, fs)?;
     system.console.screen(Screen::Clear);
     system.console.screen(Screen::ShowCursor);
-    let mounts = mount(context, state, fs, writable)?;
+    let namespace = processes
+        .mount_namespace()
+        .map_err(ChrootError::Namespace)?;
+    copies::detach(context.files());
+    let mounts = mount(context, state, fs, writable, namespace)?;
     find_shell(context, system.console, mounts, fs)
 }
 
@@ -251,30 +243,32 @@ fn ask_and_unlock(
     Ok(!fs.is_snapshot() && writable::is_writable(runner, &pool))
 }
 
-/// Mounts `fs` on its mount point in the state directory, read/write when
-/// `writable`, where that path passes through no link and no other mount
-/// and holds no other filesystem, as `zbm_bootenv::mount_zfs` checks for
-/// every mount of a filesystem, and reads its mount ID; this system's
-/// `/etc/resolv.conf`, read-only, over the filesystem's, before anything
-/// else is mounted below it ([`resolv::name_servers`]); then, as
-/// `zfs-chroot` did, the kernel's file systems ([`kernel::mount`]): `/tmp`
-/// bound below it, a `proc`, a `sysfs` and `/dev` bound below it; on EFI,
-/// this system's `efivarfs` remounted in the chroot's mode, or mounted so
-/// where it is not, and one on the chroot's `sysfs`; and a `devpts` where
-/// the bound `/dev` has `pts`. A mount point that is a symbolic link, or
-/// passes through one, is not mounted, with a notice; a mount below the
-/// filesystem that fails is left out, as `zfs-chroot` left it.
+/// Mounts, in `namespace`, `fs` on its mount point in the state directory,
+/// read/write when `writable`, where that path passes through no link and
+/// no other mount and holds no other filesystem, as
+/// `zbm_bootenv::mount_zfs` checks, in the namespace's table, for every
+/// mount of a filesystem; this system's `/etc/resolv.conf`, read-only,
+/// over the filesystem's, before anything else is mounted below it
+/// ([`resolv::name_servers`]); then, as `zfs-chroot` did, the kernel's
+/// file systems ([`kernel::mount`]): `/tmp` bound below it, a `proc`, a
+/// `sysfs` and `/dev` bound below it; on EFI, one `efivarfs` on the
+/// chroot's `sysfs`, with this system's remounted in the chroot's mode
+/// where it is mounted; and a `devpts` where the bound `/dev` has `pts`. A
+/// mount point that is a symbolic link, or passes through one, is not
+/// mounted, with a notice; a mount below the filesystem that fails is
+/// left out, as `zfs-chroot` left it. Each mount is left as it is made.
 ///
 /// # Errors
 ///
 /// [`ChrootError::Mount`] when the filesystem could not be mounted, or its
 /// mount point is refused, with an error line that says why; nothing is
-/// created or mounted then.
+/// created or mounted then, and the namespace ends.
 fn mount<'c>(
     context: &'c Context<'_>,
     state: &State<'_>,
     fs: &FilesystemName,
     writable: bool,
+    namespace: Box<dyn ChrootNamespace + 'c>,
 ) -> Result<Mounts<'c>, ChrootError> {
     let files = context.files();
     let root = if writable {
@@ -282,22 +276,20 @@ fn mount<'c>(
     } else {
         zbm_bootenv::mount_zfs(context, state, fs, Noise::Shown)
     };
-    let root = root.ok_or_else(|| ChrootError::Mount(fs.clone()))?;
-    let at = root.path().to_path_buf();
+    let at = root.ok_or_else(|| ChrootError::Mount(fs.clone()))?.leave();
     let mount = Mount::new(context.runner(), files);
     let mut mounts = Mounts {
-        below: Vec::new(),
-        place: root::Root::new(files, state.base(), at.clone(), fs.clone()),
-        root: Some(root.recursive()),
-        mount,
+        _namespace: namespace,
         host: None,
         notices: vec![notice(&fs.to_string(), writable)],
+        at,
         files,
         tmp: false,
     };
-    let names = resolv::name_servers(mount, files, &at);
-    mounts.below.extend(names.mounts);
-    mounts.notices.extend(names.notices);
+    let at = mounts.at.clone();
+    mounts
+        .notices
+        .extend(resolv::name_servers(mount, files, &at));
     kernel::mount(mount, &at, writable, &mut mounts);
     Ok(mounts)
 }
@@ -318,7 +310,7 @@ fn find_shell<'c>(
     mounts: Mounts<'c>,
     fs: &FilesystemName,
 ) -> Result<Prepared<'c>, ChrootError> {
-    let chroot = Chroot::find(context.runner(), context.files(), mounts.place.at(), fs)
+    let chroot = Chroot::find(context.runner(), context.files(), &mounts.at, fs)
         .map_err(ChrootError::Start)?
         .ok_or_else(|| ChrootError::NoShell(fs.clone()))?;
     let mut said = mounts.notices.join("\n");

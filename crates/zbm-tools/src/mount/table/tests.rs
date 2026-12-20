@@ -10,6 +10,7 @@ fn each_escape_the_kernel_writes_is_read_back() {
     let written = b"7 1 0:7 / /a\\040b\\011c\\012d\\134e rw - zfs t\\040x rw\n";
     let read = Listed {
         id: 7,
+        parent: 1,
         root: b"/".to_vec(),
         point: b"/a b\tc\nd\\e".to_vec(),
         kind: b"zfs".to_vec(),
@@ -27,6 +28,7 @@ fn odd_mountinfo_lines_are_skipped() {
         "40 1 0:1 /\n",
         "-1 1 0:1 / /negative rw\n",
         "abc 1 0:1 / /word rw\n",
+        "44 x 0:1 / /parentless rw\n",
         "99999999999999999999999 1 0:1 / /huge rw\n",
         "  41   1 0:1 / /spaced  rw\n",
         "42 1 0:1 / /odd\\0\\999\\x\\04 rw\n",
@@ -65,51 +67,13 @@ fn a_line_without_a_separator_has_no_kind_or_source() {
     let table = b"52 1 0:52 /dir /alone rw shared:1 zfs tank/c rw\n";
     let read = Listed {
         id: 52,
+        parent: 1,
         root: b"/dir".to_vec(),
         point: b"/alone".to_vec(),
         kind: Vec::new(),
         source: Vec::new(),
     };
     assert_eq!(mounts(table).collect::<Vec<_>>(), [read]);
-}
-
-#[test]
-fn is_mounted_as_is_false_for_the_same_mount() {
-    let line = zfs_mount(60, b"/zfsbootmenu/a");
-    let again = zfs_mount(60, b"/elsewhere");
-
-    assert!(!line.is_mounted_as(&line));
-    assert!(!again.is_mounted_as(&line));
-}
-
-#[test]
-fn is_mounted_as_is_true_for_another_mount_of_the_same_source() {
-    let first = zfs_mount(60, b"/zfsbootmenu/a");
-    let second = zfs_mount(61, b"/zfsbootmenu/a");
-    let other_root = Listed {
-        root: b"/sub".to_vec(),
-        ..zfs_mount(62, b"/zfsbootmenu/a")
-    };
-    let other_source = Listed {
-        source: b"tank/other".to_vec(),
-        ..zfs_mount(63, b"/zfsbootmenu/a")
-    };
-
-    assert!(second.is_mounted_as(&first));
-    assert!(first.is_mounted_as(&second));
-    assert!(!other_root.is_mounted_as(&first));
-    assert!(!other_source.is_mounted_as(&first));
-}
-
-/// A mount `id` of `tank/a`'s root directory on `point`.
-fn zfs_mount(id: u64, point: &[u8]) -> Listed {
-    Listed {
-        id,
-        root: b"/".to_vec(),
-        point: point.to_vec(),
-        kind: b"zfs".to_vec(),
-        source: b"tank/a".to_vec(),
-    }
 }
 
 /// The ID and the mount point of each mount of `table`.
@@ -140,15 +104,22 @@ fn field() -> impl Strategy<Value = Vec<u8>> {
 
 /// A mount as [`mounts`] reads it, from arbitrary fields.
 fn listed() -> impl Strategy<Value = Listed> {
-    (any::<u64>(), field(), field(), field(), field()).prop_map(
-        |(id, root, point, kind, source)| Listed {
+    (
+        any::<u64>(),
+        any::<u64>(),
+        field(),
+        field(),
+        field(),
+        field(),
+    )
+        .prop_map(|(id, parent, root, point, kind, source)| Listed {
             id,
+            parent,
             root,
             point,
             kind,
             source,
-        },
-    )
+        })
 }
 
 /// The optional fields the kernel may write before `-`.
@@ -164,7 +135,7 @@ fn optional() -> impl Strategy<Value = Vec<&'static str>> {
 
 /// `listed`'s line as the kernel writes it, with `optional` fields.
 fn line(listed: &Listed, optional: &[&str]) -> Vec<u8> {
-    let mut written = format!("{} 1 0:1 ", listed.id).into_bytes();
+    let mut written = format!("{} {} 0:1 ", listed.id, listed.parent).into_bytes();
     written.extend(escaped(&listed.root));
     written.push(b' ');
     written.extend(escaped(&listed.point));
@@ -213,6 +184,7 @@ proptest! {
         table.extend(b" rw\n");
         let read = Listed {
             id,
+            parent: 1,
             root: b"/".to_vec(),
             point: point.clone(),
             kind: b"zfs".to_vec(),

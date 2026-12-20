@@ -65,10 +65,9 @@ fn a_failed_mount_returns_its_code_and_mounts_nothing() {
         Some(32)
     );
     assert_eq!(HostEfivars::remount(mount, "rw").err(), Some(32));
-    assert_eq!(HostEfivars::mount(mount, "rw").err(), Some(32));
     // Nothing was mounted, so nothing is unmounted, nor set back.
     let lines = runner.lines();
-    assert_eq!(lines.len(), 8, "{lines:?}");
+    assert_eq!(lines.len(), 7, "{lines:?}");
     assert!(
         lines.iter().all(|line| line.starts_with("mount ")),
         "{lines:?}"
@@ -76,14 +75,13 @@ fn a_failed_mount_returns_its_code_and_mounts_nothing() {
 }
 
 #[test]
-fn guards_unmount_in_reverse_and_the_root_recursively() {
+fn guards_unmount_in_reverse() {
     let (runner, files) = (FakeRunner::new(), FakeFiles::new());
     let mount = Mount::new(&runner, &files);
     let mounting = {
         let _root = mount
             .zfs("tank/ROOT/void", Path::new(ROOT), true, Shown::Hidden)
-            .unwrap()
-            .recursive();
+            .unwrap();
         let _tmp = mount.bind(Path::new("/tmp"), &below("tmp")).unwrap();
         let _proc = mount.proc(&below("proc")).unwrap();
         let _sys = mount.sysfs(&below("sys")).unwrap();
@@ -105,17 +103,9 @@ fn guards_unmount_in_reverse_and_the_root_recursively() {
             format!("umount {ROOT}/sys"),
             format!("umount {ROOT}/proc"),
             format!("umount {ROOT}/tmp"),
-            format!("umount -R {ROOT}"),
+            format!("umount {ROOT}"),
         ]
     );
-
-    // Unmounted at once, the root goes with everything below it too.
-    let root = mount
-        .zfs("tank/ROOT/void", Path::new(ROOT), true, Shown::Hidden)
-        .unwrap()
-        .recursive();
-    assert!(root.unmount());
-    assert_eq!(runner.lines().last(), Some(&format!("umount -R {ROOT}")));
 }
 
 #[test]
@@ -155,22 +145,6 @@ fn the_host_efivars_go_back_to_read_only_when_dropped() {
         "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o remount,ro"
     );
     assert_eq!(runner.calls()[1].get_stdout(), Stream::Inherit);
-}
-
-#[test]
-fn host_efivars_mounted_where_none_were_stay_mounted_read_only() {
-    let (runner, files) = (FakeRunner::new(), FakeFiles::new());
-    let mount = Mount::new(&runner, &files);
-    let host = HostEfivars::mount(mount, "rw").unwrap();
-    drop(host);
-    assert_eq!(
-        runner.lines(),
-        [
-            "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o rw",
-            "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o remount,ro",
-        ]
-    );
-    assert_eq!(runner.calls()[0].get_stdout(), Stream::Inherit);
 }
 
 /// The image's name servers, and where a chroot's are.

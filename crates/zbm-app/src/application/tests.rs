@@ -137,6 +137,60 @@ fn the_menus_power_off_exports_the_writable_pools_zpool_list_lists() {
     assert_eq!(fake.files.text("/proc/sysrq-trigger").as_deref(), Some("o"));
 }
 
+#[test]
+fn a_menu_left_in_a_chroot_s_namespace_refuses_every_action() {
+    let fake = FakeSystem::new();
+    fake.files.dir("/zfsbootmenu").dir("/proc");
+    fake.files.file_with_mode(
+        "/zfsbootmenu/environments/tank/ROOT/be/mnt/bin/sh",
+        "",
+        0o755,
+    );
+    fake.runner
+        .respond("zpool get -H -o value readonly tank", 0, "off\n");
+    // The chroot's namespace does not end: this thread stays in it.
+    fake.processes.fail_namespace_end();
+    let runtime = Runtime::default();
+    let app = App::new(Context::new(fake.system()), &runtime);
+    let chroot = Action::Chroot("tank/ROOT/be".parse().unwrap());
+    let console = || Through::Console(fake.system(), &NoShell);
+
+    let opened = app.apply(&chroot, console());
+
+    assert!(
+        matches!(
+            opened.last(),
+            Some(Event::Finished(model::Outcome::Done(_)))
+        ),
+        "{opened:?}"
+    );
+    let shells = |fake: &FakeSystem| {
+        fake.runner
+            .lines()
+            .iter()
+            .filter(|line| line.starts_with("/bin/"))
+            .count()
+    };
+    let before = shells(&fake);
+    let ran = fake.runner.lines().len();
+    for action in [chroot, Action::Reboot, Action::Shell] {
+        assert_eq!(app.apply(&action, console()), stranded(), "{action:?}");
+    }
+    assert_eq!(shells(&fake), before);
+    // Nor quietly: a change would act on the chroot's mounts.
+    let take = Action::CreateSnapshot("tank/ROOT/be@new".parse().unwrap());
+    assert_eq!(
+        app.apply(&take, Through::Quietly(fake.system())),
+        stranded()
+    );
+    assert_eq!(fake.runner.lines().len(), ran);
+    assert_eq!(fake.files.text("/proc/sysrq-trigger"), None);
+    let Event::Finished(model::Outcome::Failed { next, .. }) = &stranded()[0] else {
+        panic!("a failure");
+    };
+    assert_eq!(next, &["restart ZFSBootMenu"]);
+}
+
 /// Whether `events` end as the locked menu refuses.
 fn is_refused(events: &[Event]) -> bool {
     events == auth::refused()

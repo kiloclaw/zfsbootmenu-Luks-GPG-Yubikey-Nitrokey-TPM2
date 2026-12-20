@@ -139,6 +139,37 @@ fn a_filesystem_without_a_shell_exits_1_and_says_why() {
 }
 
 #[test]
+fn no_mount_namespace_exits_1_and_says_why_before_anything_is_mounted() {
+    let fake = machine();
+    fake.processes.fail_namespaces();
+
+    let (status, stderr) = open_on(&fake, &Authority::new(Lock::Off));
+
+    assert_eq!(status, 1);
+    assert_eq!(
+        stderr,
+        "zfs-chroot: unable to make a mount namespace for the chroot\n  permission denied\n"
+    );
+    assert_eq!(mounts_and_shells(&fake), Vec::<String>::new());
+}
+
+#[test]
+fn a_thread_left_in_the_chroot_s_namespace_exits_1() {
+    let fake = machine();
+    fake.processes.fail_namespace_end();
+
+    let (status, stderr) = open_on(&fake, &Authority::new(Lock::Off));
+
+    assert_eq!(status, 1);
+    assert_eq!(
+        stderr,
+        "zfs-chroot: unable to go back to ZFSBootMenu's mount namespace\n"
+    );
+    let ran = mounts_and_shells(&fake);
+    assert_eq!(ran.last().map(String::as_str), Some("/bin/sh"), "{ran:?}");
+}
+
+#[test]
 fn a_shell_that_cannot_start_says_its_cause() {
     let error = ChrootError::Start(io::Error::other("no \x1b[31mroot"));
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());

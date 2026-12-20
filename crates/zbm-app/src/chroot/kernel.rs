@@ -4,7 +4,15 @@
 //! `devpts` on its `/dev`. Each mount point is walked right before its
 //! mount ([`obstacle`]): one that is a symbolic link, or passes through
 //! one, is not mounted, and a notice says why. A mount that fails is left
-//! out, as `zfs-chroot` left it.
+//! out, as `zfs-chroot` left it. Each mount is left as soon as it is made:
+//! the end of the chroot's mount namespace takes it.
+//!
+//! This system's `/tmp` is bound alone, without the mounts below it, but
+//! its directories are this system's: removing one that is a mount point
+//! in ZFSBootMenu's namespace alone detaches that mount there too. So
+//! ZFSBootMenu mounts nothing below `/tmp`: its key devices are mounted
+//! below `/run/zfsbootmenu-keys` (`zbm_luks::keyfile`), and this system's
+//! `/run` is not bound (the name servers' `tmpfs` is the chroot's own).
 
 use std::path::{Path, PathBuf};
 
@@ -21,8 +29,8 @@ pub(super) const MOUNT_POINTS: [&str; 4] = ["tmp", "proc", "sys", "dev"];
 const EFIVARS: &str = "/sys/firmware/efi/efivars";
 
 /// Mounts the kernel's file systems with `mount` below the root at `at`,
-/// in the chroot's mode, read/write when `writable`, into `mounts`, with
-/// a notice for each one refused: `/tmp`, which `mounts` records,
+/// in the chroot's mode, read/write when `writable`, with a notice in
+/// `mounts` for each one refused: `/tmp`, which `mounts` records,
 /// `/proc`, `/sys` and `/dev`; then, on EFI, an `efivarfs` only where the
 /// chroot's `sysfs` is mounted, and a `devpts` only where `/dev` is bound
 /// and has `pts`.
@@ -45,12 +53,12 @@ pub(super) fn mount<'c>(mount: Mount<'c>, at: &Path, writable: bool, mounts: &mu
         && mounts.files.is_dir(&pts)
         && let Ok(devpts) = mount.devpts(&pts)
     {
-        mounts.below.push(devpts);
+        let _ = devpts.leave();
     }
 }
 
 /// Mounts with `how` on `path` below the root at `at` where nothing is in
-/// the way ([`allowed`]), into `mounts`: the mount point, where it is
+/// the way ([`allowed`]), and leaves it: the mount point, where it is
 /// mounted.
 fn on<'c>(
     mounts: &mut Mounts<'c>,
@@ -61,7 +69,7 @@ fn on<'c>(
     let target = allowed(mounts, at, path, &format!("/{path}"))?;
     match how(&target) {
         Ok(mounted) => {
-            mounts.below.push(mounted);
+            let _ = mounted.leave();
             Some(target)
         }
         Err(code) => {
@@ -86,11 +94,14 @@ fn allowed(mounts: &mut Mounts<'_>, at: &Path, path: &str, what: &str) -> Option
     }
 }
 
-/// On EFI, this system's `efivarfs` remounted in the chroot's mode, or
-/// mounted so where it is not, and one on the chroot's `sysfs` below the
-/// root at `at`, into `mounts`. This system's is left alone when the
-/// chroot's mount point is refused, and set back to read-only at once,
-/// before the shell, when the chroot's does not mount.
+/// On EFI, an `efivarfs` on the chroot's `sysfs` below the root at `at`,
+/// in the chroot's mode, and this system's, where it is mounted,
+/// remounted in that mode until `mounts` is dropped, since the chroot's
+/// shares its superblock. This system's is
+/// left alone when the chroot's mount point is refused, and set back to
+/// read-only at once, before the shell, when the chroot's does not mount.
+/// Where this system has none mounted, the chroot's is the only one, and
+/// it ends with the chroot's mount namespace.
 fn efivarfs<'c>(mount: Mount<'c>, at: &Path, writable: bool, mounts: &mut Mounts<'c>) {
     let files = mounts.files;
     if !files.is_dir(Path::new("/sys/firmware/efi")) {
@@ -101,25 +112,23 @@ fn efivarfs<'c>(mount: Mount<'c>, at: &Path, writable: bool, mounts: &mut Mounts
     };
     let mode = if writable { "rw" } else { "ro" };
     let host = if zbm_bootenv::is_mount_point(files, EFIVARS) {
-        HostEfivars::remount(mount, mode)
+        match HostEfivars::remount(mount, mode) {
+            Ok(host) => Some(host),
+            Err(_) => return,
+        }
     } else {
-        HostEfivars::mount(mount, mode)
-    };
-    let Ok(host) = host else {
-        return;
+        None
     };
     match mount.efivarfs_in(&inside, mode) {
         Ok(efivarfs) => {
-            mounts.below.push(efivarfs);
+            let _ = efivarfs.leave();
             mounts.notices.push(notice("efivarfs", writable));
-            mounts.host = Some(host);
+            mounts.host = host;
         }
         Err(code) => {
-            tracing::debug!(
-                code,
-                "no efivarfs in the chroot: this system's is read-only again"
-            );
+            // This system's, if it was remounted, is read-only again.
             drop(host);
+            tracing::debug!(code, "no efivarfs in the chroot");
         }
     }
 }

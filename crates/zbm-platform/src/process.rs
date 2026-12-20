@@ -61,9 +61,11 @@ pub trait Processes: Send + Sync {
 
     /// Whether the calling thread is in the mount namespace it was in
     /// before any chroot: false once it could not go back from one
-    /// ([`ChrootNamespace::end`], or a drop). That is kept by the thread,
-    /// not read from `/proc`, which the namespace it stays in may have
-    /// changed. Processes that make no namespaces are always in theirs.
+    /// ([`ChrootNamespace::end`], or a drop), or when the thread that
+    /// started it could not ([`spawn_traced`](crate::event::spawn_traced)).
+    /// That is kept by the thread, not read from `/proc`, which the
+    /// namespace it stays in may have changed. Processes that make no
+    /// namespaces are always in theirs.
     fn in_initial_mount_namespace(&self) -> bool {
         true
     }

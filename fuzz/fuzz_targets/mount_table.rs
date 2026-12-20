@@ -1,23 +1,20 @@
 //! The kernel's table of mounts (`/proc/thread-self/mountinfo`), whose mount
 //! points and sources hold the names that whoever made a pool chooses (A3,
 //! inputs I3 and I5 of docs/dev/threat-model.md), and the mounts that a
-//! chroot's code makes. Reading it may not panic or hang, and whether one
-//! mount is another mount of the same filesystem is the same both ways and
-//! never true of a mount itself. Only the first 64 mounts are compared, so
-//! that the work per input stays bounded.
+//! chroot's copies of ZFSBootMenu's mounts are chosen from. Reading it may
+//! not panic or hang; each mount read back has a mount point, and its fields
+//! are no longer than the input, since undoing an escape only shortens one.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zbm_tools::mount::table::{Listed, mounts};
+use zbm_tools::mount::table::mounts;
 
 fuzz_target!(|data: &[u8]| {
-    let listed: Vec<Listed> = mounts(data).collect();
-    let first = listed.get(..64).unwrap_or(&listed);
-    for one in first {
-        assert!(!one.is_mounted_as(one));
-        for other in first {
-            assert_eq!(one.is_mounted_as(other), other.is_mounted_as(one));
-        }
+    for listed in mounts(data) {
+        assert!(!listed.point.is_empty());
+        let fields = [&listed.root, &listed.point, &listed.kind, &listed.source];
+        let read: usize = fields.iter().map(|field| field.len()).sum();
+        assert!(read <= data.len());
     }
 });

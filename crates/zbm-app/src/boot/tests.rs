@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use zbm_platform::Processes as _;
 use zbm_testkit::fakes::{FakeSystem, FileOperation};
 
 use super::*;
@@ -503,6 +504,24 @@ fn the_app_reads_the_kernels_of_the_environments_it_can_mount() {
             .iter()
             .any(|line| line.contains("tank/ROOT/locked"))
     );
+}
+
+#[test]
+fn a_thread_left_in_a_chroot_s_namespace_reads_no_kernels() {
+    let fake = machine();
+    // The chroot's namespace does not end: this thread stays in it.
+    fake.processes.fail_namespace_end();
+    drop(fake.processes.mount_namespace().unwrap());
+    let mut snapshot = model::Snapshot {
+        environments: vec![environment(BE, model::Encryption::None)],
+        ..model::Snapshot::default()
+    };
+    let runtime = crate::Runtime::default().with_boot(settings());
+    let app = crate::App::new(fake.context(), &runtime);
+    app.read_kernels(&mut snapshot, fake.system());
+    assert!(snapshot.environments[0].kernels.is_empty());
+    assert_eq!(fake.files.mounts_made(), Vec::<String>::new());
+    assert_eq!(lines(&fake), Vec::<String>::new());
 }
 
 #[test]

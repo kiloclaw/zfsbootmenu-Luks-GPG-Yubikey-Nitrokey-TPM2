@@ -3,10 +3,12 @@
 //!
 //! A key file is a path in the image, or `path:device` for a file on another
 //! device, such as a USB stick, which is mounted read-only for as long as the
-//! key is needed.
+//! key is needed, below `/run/zfsbootmenu-keys`.
 
+use std::io;
 use std::path::Path;
 
+use zbm_platform::Files;
 use zbm_platform::files::FileKind;
 use zbm_tools::Shown;
 use zbm_tools::mount::{Mount, Mounted};
@@ -16,6 +18,38 @@ use crate::device::{device_present, resolve_device};
 use crate::unlocker::Unlocker;
 use zbm_platform::interaction::Wait;
 use zbm_platform::interaction::{Awaited, VolumeRef, WaitRequest};
+
+/// The directory of the key devices' mount points, root's alone. It is in
+/// `/run`, which a chroot does not bind: a chroot's shell shares this
+/// system's `/tmp`, and removing a directory there that is a mount point in
+/// ZFSBootMenu's mount namespace alone would detach the key device from it.
+/// It is not below `/run/zfsbootmenu`, the sockets' directory, which the
+/// console's and a remote menu's sandboxes reach.
+const KEY_DEVICES: &str = "/run/zfsbootmenu-keys";
+
+/// Makes `dir` and its parents, and leaves `dir` accessible to its owner
+/// alone (mode 0700), root, who runs ZFSBootMenu; a link or anything but a
+/// directory at `dir` is refused, not followed.
+fn private_dir(files: &dyn Files, dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        files.create_dir_all(parent)?;
+    }
+    if let Err(error) = files.create_dir(dir)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error);
+    }
+    if files.read_link(dir).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a symbolic link",
+        ));
+    }
+    if !files.is_dir(dir) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    files.set_mode(dir, 0o700)
+}
 
 /// What looking for a key file found.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -100,8 +134,14 @@ impl Unlocker<'_> {
     fn mount_key_device(&self, device: &str, file: &str) -> FoundKey {
         let mut found = FoundKey::default();
         let files = self.context().files();
-        let _ = files.create_dir_all(Path::new("/tmp"));
-        let Some(dir) = self.temporary_dir("/tmp/luks-key") else {
+        if let Err(error) = private_dir(files, Path::new(KEY_DEVICES)) {
+            zbm_trace::error!(
+                "unable to create {dir} for key device {device}: {error}";
+                dir = KEY_DEVICES, %device, %error
+            );
+            return found;
+        }
+        let Some(dir) = self.temporary_dir(&format!("{KEY_DEVICES}/luks-key")) else {
             zbm_trace::error!("unable to create a mount point for key device {device}"; %device);
             return found;
         };
@@ -311,7 +351,9 @@ mod tests {
             found
         });
         let mount = found.mount.unwrap();
-        assert!(mount.starts_with("/tmp/luks-key."));
+        assert!(mount.starts_with("/run/zfsbootmenu-keys/luks-key."));
+        let dir = fake.files.metadata(Path::new(KEY_DEVICES)).unwrap();
+        assert_eq!((dir.kind, dir.mode), (FileKind::Directory, 0o700));
         assert_eq!(found.path, Some(format!("{mount}/keys/a.key")));
         let lines = fake.runner.lines();
         assert_eq!(lines[0], format!("mount -o ro /dev/sdb1 {mount}"));
@@ -380,11 +422,61 @@ mod tests {
                 .files
                 .paths()
                 .iter()
-                .any(|path| path.starts_with("/tmp/luks-key."))
+                .any(|path| path.starts_with("/run/zfsbootmenu-keys/luks-key."))
         );
         assert_eq!(
             crate::testing::warnings(&fake),
             ["unable to mount LUKS key device /dev/sdb1"]
         );
+    }
+
+    #[test]
+    fn the_key_devices_directory_is_made_private_and_never_followed() {
+        // An existing directory is made root's alone.
+        let fake = FakeSystem::new();
+        fake.files.dir(KEY_DEVICES).block_device("/dev/sdb1");
+        fake.runner.respond_program("mount", 0, "");
+        with_session(&fake, false, |session| {
+            let found = session.find_keyfile("/k:/dev/sdb1", VOLUME);
+            assert!(found.mount.is_some());
+            session.release_keyfile(&found);
+        });
+        let dir = fake.files.metadata(Path::new(KEY_DEVICES)).unwrap();
+        assert_eq!((dir.kind, dir.mode), (FileKind::Directory, 0o700));
+        // A link or a file there is refused: nothing is mounted, made or
+        // changed through it.
+        for planted in ["link", "file"] {
+            let fake = FakeSystem::new();
+            fake.files.dir("/elsewhere").block_device("/dev/sdb1");
+            if planted == "link" {
+                fake.files.symlink(KEY_DEVICES, "/elsewhere");
+            } else {
+                fake.files.file(KEY_DEVICES, "");
+            }
+            fake.runner.respond_program("mount", 0, "");
+            with_session(&fake, false, |session| {
+                assert_eq!(
+                    session.find_keyfile("/k:/dev/sdb1", VOLUME),
+                    FoundKey::default()
+                );
+            });
+            assert!(fake.runner.calls().is_empty(), "{planted}");
+            let elsewhere = fake.files.metadata(Path::new("/elsewhere")).unwrap();
+            assert_eq!(elsewhere.mode, 0o755, "{planted}");
+            assert!(
+                !fake
+                    .files
+                    .paths()
+                    .iter()
+                    .any(|path| path.to_string_lossy().contains("luks-key")),
+                "{planted}"
+            );
+            assert!(
+                fake.kmsg()
+                    .contains("unable to create /run/zfsbootmenu-keys for key device /dev/sdb1"),
+                "{planted}: {}",
+                fake.kmsg()
+            );
+        }
     }
 }

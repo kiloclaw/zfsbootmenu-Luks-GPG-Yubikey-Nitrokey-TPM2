@@ -2,11 +2,16 @@
 //! auto, command line and crypttab modes, key devices, key scripts, and
 //! closing volumes before booting.
 
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::time::Duration;
 
 use crate::harness::{
     Case, Checks, Format, Lab, LinesConsole, enabled, has_line, mounted, run, script,
 };
+
+/// The directory that key devices are mounted below
+/// (`zbm_luks::keyfile`'s `KEY_DEVICES`).
+const KEY_DEVICES: &str = "/run/zfsbootmenu-keys";
 
 /// `ls /dev/mapper | grep -q <text>`.
 fn listed(case: &Case<'_>, text: &str) -> bool {
@@ -151,13 +156,36 @@ fn unlock() {
     let c = case();
     c.cmdline("zbm.luks", &format!("{dev_a}\n"));
     c.cmdline("zbm.luks_key", "/keys/zfsA.key:LABEL=ZBMKEY\n");
+    // A directory left by an earlier run is opened up, so that its mode is
+    // this run's.
+    let _ = std::fs::set_permissions(KEY_DEVICES, std::fs::Permissions::from_mode(0o755));
     c.unlock(&[]);
     checks.check(
         "A mapped without prompt",
         c.mapped(&format!("luks-{uuid_a}")),
     );
     checks.check("no passphrase prompt", npw(&c) == 0);
-    checks.check("key device unmounted", !mounted("/tmp/luks-key"));
+    checks.check(
+        "key device unmounted",
+        !mounted(&format!("{KEY_DEVICES}/luks-key")),
+    );
+    let keys = std::fs::symlink_metadata(KEY_DEVICES);
+    checks.check(
+        "key devices' directory root's alone",
+        keys.is_ok_and(|keys| {
+            keys.is_dir() && keys.uid() == 0 && keys.permissions().mode() & 0o7777 == 0o700
+        }),
+    );
+    // The unlocking ran in this process, whose ID names its mount points.
+    let ours = format!("luks-key.{}-", std::process::id());
+    checks.check(
+        "key device's mount point removed",
+        std::fs::read_dir(KEY_DEVICES).is_ok_and(|entries| {
+            !entries
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(&ours))
+        }),
+    );
 
     // --------------------------------------------------------- crypttab mode
     checks.case("crypttab: key file, prompt w/ retry, noauto, nofail");
@@ -307,5 +335,7 @@ fn unlock() {
     checks.check("LABEL/label/bare UUID resolve; bogus rejected", resolved);
     let _ = has_line;
 
-    checks.finish(52);
+    // The Bash suite's 52, and the two checks of the key devices' directory
+    // in `/run` (SB18), where the legacy runtime mounts them in `/tmp`.
+    checks.finish(52 + 2);
 }

@@ -1,5 +1,6 @@
 //! Starting threads: the only place a thread is started, so that every one
-//! logs where the thread that started it does.
+//! logs where the thread that started it does, and is stranded in a
+//! chroot's mount namespace when that thread is.
 
 #![allow(
     clippy::disallowed_methods,
@@ -10,13 +11,18 @@ use std::io;
 use std::thread::{Builder, JoinHandle, Scope, ScopedJoinHandle};
 
 use tracing::{Dispatch, Span};
+use zbm_sys::namespace::MountNamespace;
 
 /// What a worker takes from the thread that starts it: where its messages
-/// go (the kernel log and the journal installed for that thread) and the
-/// span they belong to.
+/// go (the kernel log and the journal installed for that thread), the span
+/// they belong to, and whether that thread is
+/// [stranded](MountNamespace::is_stranded). A thread starts in the mount
+/// namespace of the thread that starts it, so a worker of a stranded
+/// thread is in the namespace that thread could not leave.
 struct Tracing {
     dispatch: Dispatch,
     span: Span,
+    stranded: bool,
 }
 
 impl Tracing {
@@ -25,11 +31,16 @@ impl Tracing {
         Tracing {
             dispatch: tracing::dispatcher::get_default(Dispatch::clone),
             span: Span::current(),
+            stranded: MountNamespace::is_stranded(),
         }
     }
 
-    /// Runs `work` with this tracing.
+    /// Runs `work` with this tracing, stranded as the thread that started
+    /// it was.
     fn run<T>(self, work: impl FnOnce() -> T) -> T {
+        if self.stranded {
+            MountNamespace::mark_stranded();
+        }
         tracing::dispatcher::with_default(&self.dispatch, || self.span.in_scope(work))
     }
 }

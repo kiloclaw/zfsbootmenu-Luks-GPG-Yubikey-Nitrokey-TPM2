@@ -169,8 +169,7 @@ impl MountNamespace {
         let Some(back) = self.back.take() else {
             return Ok(());
         };
-        back.go()
-            .inspect_err(|_| STRANDED.with(|stranded| stranded.set(true)))
+        back.go().inspect_err(|_| MountNamespace::mark_stranded())
     }
 
     /// Whether the calling thread made a mount namespace and could not go
@@ -180,6 +179,13 @@ impl MountNamespace {
     /// thread's life.
     pub fn is_stranded() -> bool {
         STRANDED.with(Cell::get)
+    }
+
+    /// Marks the calling thread [stranded](MountNamespace::is_stranded),
+    /// as a thread started by a stranded thread is: it starts in the mount
+    /// namespace that thread could not leave.
+    pub fn mark_stranded() {
+        STRANDED.with(|stranded| stranded.set(true));
     }
 }
 

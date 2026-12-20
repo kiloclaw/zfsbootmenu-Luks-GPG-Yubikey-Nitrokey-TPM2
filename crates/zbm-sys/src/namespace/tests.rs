@@ -122,6 +122,11 @@ fn a_thread_that_cannot_go_back_is_stranded_for_good() {
     thread.join().unwrap();
     // The flag is the thread's.
     assert!(!MountNamespace::is_stranded());
+    let marked = std::thread::spawn(|| {
+        MountNamespace::mark_stranded();
+        MountNamespace::is_stranded()
+    });
+    assert!(marked.join().unwrap());
 }
 
 #[test]

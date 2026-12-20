@@ -20,7 +20,7 @@ fn without_system_calls_the_programs_run_with_the_legacy_command_lines() {
         .unwrap()
         .leave();
     mount
-        .read_only("/dev/sdb1", Path::new("/tmp/luks-key.1-0"))
+        .read_only("/dev/sdb1", Path::new("/run/zfsbootmenu-keys/luks-key.1-0"))
         .unwrap()
         .leave();
     mount
@@ -41,7 +41,7 @@ fn without_system_calls_the_programs_run_with_the_legacy_command_lines() {
         [
             "mount -o zfsutil,ro -t zfs tank/ROOT/void /zfsbootmenu/mnt",
             "mount -o ro -t zfs tank/ROOT/void@a /zfsbootmenu/mnt",
-            "mount -o ro /dev/sdb1 /tmp/luks-key.1-0",
+            "mount -o ro /dev/sdb1 /run/zfsbootmenu-keys/luks-key.1-0",
             "mount -r tank/hooks /.external_hooks",
             "mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o remount,rw",
             "umount /zfsbootmenu/mnt",
@@ -141,6 +141,39 @@ fn system_calls_come_first_and_the_programs_after_them_fail() {
 }
 
 #[test]
+fn a_link_is_never_unmounted_through() {
+    // The system call is made without following the link and fails, and
+    // `umount`, which would follow it, does not run.
+    for system_calls in [true, false] {
+        let runner = FakeRunner::new();
+        let files = FakeFiles::new();
+        files
+            .dir("/dev")
+            .dir("/zfsbootmenu")
+            .symlink("/zfsbootmenu/mnt", "/elsewhere");
+        if system_calls {
+            files.mount_calls(true);
+        }
+        let log = zbm_platform::KernelLog::new(&files, "7", Path::new("/zfsbootmenu"), 1).install();
+        let mnt = Path::new("/zfsbootmenu/mnt");
+        assert!(!Mount::new(&runner, &files).unmount(mnt, Shown::Console));
+        drop(log);
+        assert!(runner.lines().is_empty());
+        let made: &[&str] = if system_calls {
+            &["umount /zfsbootmenu/mnt"]
+        } else {
+            &[]
+        };
+        assert_eq!(files.mounts_made(), made);
+        let kmsg = files.read_to_string(Path::new("/dev/kmsg")).unwrap();
+        assert!(
+            kmsg.contains("not unmounting /zfsbootmenu/mnt: it is a symbolic link"),
+            "{kmsg}"
+        );
+    }
+}
+
+#[test]
 fn securityfs_mounts_read_only_and_a_failure_is_its_exit_status() {
     let (runner, files) = (FakeRunner::new(), FakeFiles::new());
     let line = "mount -t securityfs securityfs /sys/kernel/security -o ro,nosuid,nodev,noexec";
@@ -203,32 +236,4 @@ fn a_block_device_is_mounted_with_the_type_mount_finds() {
         Mount::new(&failing, &files).block("/dev/vdb", dir).err(),
         Some(32)
     );
-}
-
-#[test]
-fn unmount_lazy_runs_umount_l_quietly() {
-    let (runner, files) = (FakeRunner::new(), FakeFiles::new());
-    let mnt = Path::new("/zfsbootmenu/environments/tank/ROOT/be/mnt");
-    assert_eq!(Mount::new(&runner, &files).unmount_lazy(mnt), Ok(()));
-    assert_eq!(
-        runner.lines(),
-        ["umount -l /zfsbootmenu/environments/tank/ROOT/be/mnt"]
-    );
-    let call = &runner.calls()[0];
-    assert_eq!(*call.get_stdin(), Input::Null);
-    assert_eq!(call.get_stdout(), Stream::Null);
-    assert_eq!(call.get_stderr(), Stream::Null);
-
-    // A failure is its exit status, and none of the system calls is tried.
-    let failing = FakeRunner::new();
-    let calls = FakeFiles::new();
-    calls.mount_calls(true);
-    failing.respond(
-        "umount -l /zfsbootmenu/environments/tank/ROOT/be/mnt",
-        32,
-        "",
-    );
-    assert_eq!(Mount::new(&failing, &calls).unmount_lazy(mnt), Err(32));
-    assert_eq!(failing.lines().len(), 1);
-    assert_eq!(calls.mounts_made(), Vec::<String>::new());
 }

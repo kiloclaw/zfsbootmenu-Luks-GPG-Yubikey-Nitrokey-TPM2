@@ -3,6 +3,8 @@
 //! links followed inside the chroot's root. Nothing is written to the
 //! environment: where its file is a link into an empty `/run`, as
 //! systemd-resolved's is, a `/run` in memory holds the link's target.
+//! What is mounted is left: the end of the chroot's mount namespace takes
+//! it.
 
 use std::path::Path;
 
@@ -19,24 +21,15 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// The directory below the root whose links' targets a `tmpfs` may hold.
 const RUN: &str = "run";
 
-/// What a chroot mounted for its name servers: the mounts in order, and
-/// their notices.
-#[derive(Default)]
-pub(super) struct NameServers<'c> {
-    /// The mounts, in the order made.
-    pub(super) mounts: Vec<Mounted<'c>>,
-    /// What is mounted how, or why nothing is, for the person.
-    pub(super) notices: Vec<String>,
-}
-
 /// Mounts this system's `/etc/resolv.conf`, when it is a file that is not
 /// empty, read-only with `mount` on the environment's in the chroot whose
 /// root is mounted at `at`, as `files` find it there
 /// ([`inside::resolve`]): on a file, or, for a path missing below an empty
 /// `/run`, on a file made in a `tmpfs` on that `/run`. Where the
 /// environment's side leads elsewhere, nothing is mounted, and a notice
-/// says why.
-pub(super) fn name_servers<'c>(mount: Mount<'c>, files: &dyn Files, at: &Path) -> NameServers<'c> {
+/// says why. The notices of what is mounted how, or why nothing is, for
+/// the person.
+pub(super) fn name_servers(mount: Mount<'_>, files: &dyn Files, at: &Path) -> Vec<String> {
     let image = Path::new(RESOLV_CONF);
     let has_servers = files
         .metadata(image)
@@ -46,13 +39,13 @@ pub(super) fn name_servers<'c>(mount: Mount<'c>, files: &dyn Files, at: &Path) -
             path = RESOLV_CONF,
             "this system has no name servers for the chroot"
         );
-        return NameServers::default();
+        return Vec::new();
     }
     match inside::resolve(files, at, image) {
         Ok(inside) if files.is_file(&inside.path.under(at)) => bind(mount, at, &inside)
-            .map_or_else(NameServers::default, |(bound, said)| NameServers {
-                mounts: vec![bound],
-                notices: vec![said],
+            .map_or_else(Vec::new, |(bound, said)| {
+                let _ = bound.leave();
+                vec![said]
             }),
         Ok(inside) => refused(&format!(
             "{} is not a file",
@@ -85,14 +78,9 @@ fn is_empty_run(files: &dyn Files, at: &Path, path: &InRoot) -> bool {
 
 /// Mounts a `tmpfs` with `mount` on the chroot's `/run`, below `at`, makes
 /// `path` there, its directories and an empty file, and binds the image's
-/// name servers over it, read-only; nothing, with nothing left mounted,
-/// when a step fails.
-fn in_memory<'c>(
-    mount: Mount<'c>,
-    files: &dyn Files,
-    at: &Path,
-    path: InRoot,
-) -> Option<NameServers<'c>> {
+/// name servers over it, read-only: their notices. Nothing, with nothing
+/// left mounted, when a step fails.
+fn in_memory(mount: Mount<'_>, files: &dyn Files, at: &Path, path: InRoot) -> Option<Vec<String>> {
     let run = mount
         .tmpfs(&path.top().under(at))
         .inspect_err(|code| tracing::debug!(code, "no /run in memory for the chroot"))
@@ -109,10 +97,8 @@ fn in_memory<'c>(
         followed: true,
     };
     let (bound, said) = bind(mount, at, &inside)?;
-    Some(NameServers {
-        mounts: vec![run, bound],
-        notices: vec![notice("/run (in memory)", true), said],
-    })
+    let _ = (run.leave(), bound.leave());
+    Some(vec![notice("/run (in memory)", true), said])
 }
 
 /// Binds this system's name servers with `mount` on `inside`, below `at`,
@@ -144,12 +130,9 @@ fn bind<'c>(mount: Mount<'c>, at: &Path, inside: &Inside) -> Option<(Mounted<'c>
     }
 }
 
-/// Nothing mounted, and the notice that this system's name servers are
-/// not mounted, and `why`, escaped.
-fn refused<'c>(why: &str) -> NameServers<'c> {
+/// The notice that this system's name servers are not mounted, and
+/// `why`, escaped.
+fn refused(why: &str) -> Vec<String> {
     tracing::debug!(why, "the chroot's name servers are not mounted");
-    NameServers {
-        mounts: Vec::new(),
-        notices: vec![not_mounted(RESOLV_CONF, why)],
-    }
+    vec![not_mounted(RESOLV_CONF, why)]
 }

@@ -213,6 +213,7 @@ impl Unlocker<'_> {
     /// Loads the sealed object of `plan` below the storage root key in a
     /// private directory, satisfies its policy and unseals it.
     fn unseal(&self, plan: &Unseal) -> Unsealed {
+        // In `/tmp` only where `/run` fails: it holds no mount point, no secret.
         let Some(work) = self
             .temporary_dir("/run/zbm-tpm2")
             .or_else(|| self.temporary_dir("/tmp/zbm-tpm2"))

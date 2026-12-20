@@ -129,8 +129,9 @@ pub trait Application {
 
     /// Fills in the kernels of the environments of `snapshot` whose keys
     /// are loaded, which mounts each read-only on `console`, the front
-    /// end's whole system; the snapshot alone mounts nothing. Its time
-    /// becomes the time the kernels were read.
+    /// end's whole system; the snapshot alone mounts nothing. None is read
+    /// on a thread that could not leave a chroot's mount namespace. Its
+    /// time becomes the time the kernels were read.
     fn read_kernels(&self, snapshot: &mut Snapshot, console: System<'_>);
 
     /// Applies `action` through `through`; what happened comes back as
@@ -146,6 +147,17 @@ pub(crate) fn unavailable(action: &Action) -> Vec<Event> {
         what: "unable to do that here".to_owned(),
         why: vec![format!("{action:?} is not available in this program yet")],
         next: Vec::new(),
+    })]
+}
+
+/// What every action ends as once the calling thread could not leave a
+/// chroot's mount namespace: its mounts, and the mounts it sees, are the
+/// chroot's, not ZFSBootMenu's.
+fn stranded() -> Vec<Event> {
+    vec![Event::Finished(Outcome::Failed {
+        what: "unable to do that after the chroot".to_owned(),
+        why: vec!["this menu could not go back to ZFSBootMenu's mount namespace".to_owned()],
+        next: vec!["restart ZFSBootMenu".to_owned()],
     })]
 }
 
@@ -496,8 +508,10 @@ impl Application for App<'_> {
             state: &state,
             settings: &self.runtime.boot,
         };
+        // A thread left in a chroot's mount namespace mounts nothing there.
+        let mounts = console.processes.in_initial_mount_namespace();
         for environment in &mut snapshot.environments {
-            if environment.encryption != Encryption::Locked {
+            if mounts && environment.encryption != Encryption::Locked {
                 environment.kernels = boot.kernels(&environment.name);
             }
         }
@@ -508,8 +522,14 @@ impl Application for App<'_> {
 
     /// Applies `action`, then, when it may have imported, exported or
     /// opened what holds a pool, scans the pools again for the snapshots
-    /// read after it.
+    /// read after it. Nothing is done, quietly or on the console, on a
+    /// thread that could not leave a chroot's mount namespace: ZFSBootMenu
+    /// must be restarted then.
     fn apply(&self, action: &Action, through: Through<'_>) -> Vec<Event> {
+        let (Through::Quietly(console) | Through::Console(console, _)) = through;
+        if !console.processes.in_initial_mount_namespace() {
+            return stranded();
+        }
         let events = match through {
             Through::Quietly(console) => self.quietly(action, console),
             Through::Console(console, recovery) => self.on_console(action, console, recovery),

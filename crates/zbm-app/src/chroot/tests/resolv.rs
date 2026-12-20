@@ -74,27 +74,15 @@ fn the_image_s_resolv_conf_is_bound_read_only_right_after_the_root() {
 }
 
 #[test]
-fn it_is_unmounted_after_the_kernel_s_file_systems_and_before_the_root() {
+fn it_is_left_to_the_namespace_s_end_with_the_rest() {
     let fake = named();
     fake.files
         .file(format!("{MP}/etc/resolv.conf"), "")
         .dir(format!("{MP}/dev/pts"));
     open_on(&fake, "tank/ROOT/be").unwrap();
     let lines = ran(&fake);
-    let shell = lines.iter().position(|line| line == "/bin/sh").unwrap();
-    assert_eq!(
-        lines[shell + 1..],
-        [
-            format!("umount {MP}/dev/pts"),
-            format!("umount {MP}/dev"),
-            format!("umount {MP}/sys"),
-            format!("umount {MP}/proc"),
-            format!("umount {MP}/tmp"),
-            format!("umount {MP}/etc/resolv.conf"),
-            format!("umount -R {MP}"),
-        ]
-    );
-    assert!(is_all_unmounted(&lines), "{lines:#?}");
+    assert_eq!(lines.last().map(String::as_str), Some("/bin/sh"));
+    assert!(nothing_left_but_the_namespace_end(&fake), "{lines:#?}");
 }
 
 #[test]
@@ -159,7 +147,6 @@ fn an_absolute_link_is_followed_inside_the_root_never_the_image_s() {
     open_on(&fake, "tank/ROOT/be").unwrap();
     let lines = ran(&fake);
     assert_eq!(lines[1..3], bound_on(&format!("{MP}{STUB}")));
-    assert!(lines.contains(&format!("umount {MP}{STUB}")));
     assert_eq!(
         said(&fake),
         notices(&[&format!("/etc/resolv.conf -> {STUB} is mounted read-only")])
@@ -289,17 +276,22 @@ fn a_failed_remount_leaves_no_bind_and_no_notice() {
         .respond(&format!("mount -o remount,bind,ro {target}"), 32, "");
     open_on(&fake, "tank/ROOT/be").unwrap();
     let lines = ran(&fake);
+    // Undone as it is mounted, the only unmount.
     assert_eq!(lines[3], format!("umount {target}"), "{lines:#?}");
     assert_eq!(
         lines.iter().filter(|line| line.contains("resolv")).count(),
         3
     );
-    assert!(is_all_unmounted(&lines), "{lines:#?}");
+    let unmounts = lines
+        .iter()
+        .filter(|line| line.starts_with("umount"))
+        .count();
+    assert_eq!(unmounts, 1, "{lines:#?}");
     assert_eq!(said(&fake), notices(&[]));
 }
 
 #[test]
-fn a_bind_left_writable_is_said_read_write_and_unmounted_with_the_rest() {
+fn a_bind_left_writable_is_said_read_write_and_left_with_the_rest() {
     let fake = named();
     let target = format!("{MP}/etc/resolv.conf");
     fake.files.file(&target, "");
@@ -312,14 +304,8 @@ fn a_bind_left_writable_is_said_read_write_and_unmounted_with_the_rest() {
         notices(&["/etc/resolv.conf is mounted read/write"])
     );
     let lines = ran(&fake);
-    assert_eq!(
-        lines[lines.len() - 3..],
-        [
-            format!("umount {MP}/tmp"),
-            format!("umount {target}"),
-            format!("umount -R {MP}"),
-        ]
-    );
+    let shell = lines.iter().position(|line| line == "/bin/sh").unwrap();
+    assert_eq!(lines[shell - 1..], ["/bin/sh -c exit 0", "/bin/sh"]);
     // In red, as the filesystem's read/write.
     let raw = fake.console.output_text();
     assert!(raw.contains(&notice("/etc/resolv.conf", true)), "{raw:?}");
@@ -357,7 +343,7 @@ fn the_image_s_own_resolv_conf_is_never_a_mount_target() {
             .iter()
             .filter(|line| line.starts_with("mount") || line.starts_with("umount"))
             .collect();
-        assert!(mounts.len() > 8, "{lines:#?}");
+        assert!(mounts.len() >= 7, "{lines:#?}");
         for line in mounts {
             let target = line.rsplit(' ').next().unwrap_or_default();
             assert!(target.starts_with(MP), "{line}");
@@ -408,19 +394,7 @@ fn a_dangling_link_into_an_empty_run_gets_run_in_memory_and_nothing_on_the_envir
     );
     assert_eq!(lines[2..4], bound_on(&format!("{MP}{STUB}")));
     assert_eq!(lines[4], format!("mount -B /tmp {MP}/tmp"));
-    let shell = lines.iter().position(|line| line == "/bin/sh").unwrap();
-    assert_eq!(
-        lines[shell + 1..],
-        [
-            format!("umount {MP}/dev"),
-            format!("umount {MP}/sys"),
-            format!("umount {MP}/proc"),
-            format!("umount {MP}/tmp"),
-            format!("umount {MP}{STUB}"),
-            format!("umount {run}"),
-            format!("umount -R {MP}"),
-        ]
-    );
+    assert!(nothing_left_but_the_namespace_end(&fake), "{lines:#?}");
     // What is made is made in the memory on /run: the link's directories
     // and an empty file to mount on.
     assert_eq!(

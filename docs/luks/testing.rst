@@ -737,11 +737,12 @@ The device suites run the 252 checks of the Bash suites they were ported from, a
 52, ``tokens`` 55, ``edge`` 81 and ``config`` 64), 254 where the kernel reads the GPT of a loop device: ``config``'s
 two ``PARTUUID=`` cases then run too (66). The three checks of the Bash suites that reached inside the legacy code are
 unit tests. Beside them run the two checks of the salted, encrypted TPM session, the check of the PIN's hardening in
-``tokens`` (58 in all), and ``tpm2_tokens``'s 8 checks, 12 where ``systemd-cryptenroll`` hardens PINs with Argon2id:
-263 checks in a container with systemd 255 whose kernel has no GPT support (15 November 2026, all passed, also with
-``fido2-tools`` and ``ykpers`` removed, a LUKS volume of the host's own on a loop device and a ``hidraw`` device of
-its own), and 269 on a host with systemd 262 whose kernel reads the GPT, such as Fedora 45. ``cargo xtask test
-devices`` runs them on the host and in the build container.
+``tokens`` (58 in all), the two checks of the key devices' directory in ``unlock`` (54 in all, SB18), and
+``tpm2_tokens``'s 8 checks, 12 where ``systemd-cryptenroll`` hardens PINs with Argon2id: 265 checks in a container
+with systemd 255 whose kernel has no GPT support, and 271 on a host with systemd 262 whose kernel reads the GPT, such
+as Fedora 45. Before SB18 they were 263 and 269; the 263 all passed in such a container on 15 November 2026, also
+with ``fido2-tools`` and ``ykpers`` removed, a LUKS volume of the host's own on a loop device and a ``hidraw`` device
+of its own. ``cargo xtask test devices`` runs them on the host and in the build container.
 
 Virtual-machine tests
 ~~~~~~~~~~~~~~~~~~~~~

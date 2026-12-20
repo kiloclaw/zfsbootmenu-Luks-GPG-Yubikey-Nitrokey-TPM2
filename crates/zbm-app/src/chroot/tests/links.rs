@@ -1,4 +1,5 @@
-//! The kernel's mounts on no link, and no unmount through one (SB16).
+//! The kernel's mounts on no link (SB16), and no unmount at all: the end
+//! of the chroot's mount namespace takes them (SB18).
 
 use std::sync::Mutex;
 
@@ -6,7 +7,7 @@ use pretty_assertions::assert_eq;
 use proptest::prelude::*;
 use zbm_tools::mount::inside::{self, Unresolved};
 
-use super::resolv::{STUB, named};
+use super::resolv::named;
 use super::*;
 
 /// What `fake`'s console said, without colours.
@@ -38,18 +39,6 @@ fn is_target(lines: &[String], target: &str) -> bool {
     })
 }
 
-/// Makes the interactive shell of `fake`'s chroot leave `path` a link to
-/// `target` as it runs.
-fn shell_leaves_link(fake: &FakeSystem, path: String, target: &'static str) {
-    let files = fake.files.clone();
-    fake.runner.first(move |command| {
-        if command.display() == "/bin/sh" {
-            files.symlink(&path, target);
-        }
-        None
-    });
-}
-
 /// The host's `efivarfs` set to `options`.
 fn host_efivarfs(options: &str) -> String {
     format!("mount -t efivarfs efivarfs /sys/firmware/efi/efivars -o {options}")
@@ -72,7 +61,7 @@ fn a_tmp_that_links_to_etc_is_not_bound_and_the_notice_says_why() {
         notices(&["/tmp is not mounted: it is a link to /etc"], false)
     );
     assert_eq!(fake.files.operations(), []);
-    assert!(is_all_unmounted(&lines), "{lines:#?}");
+    assert!(nothing_left_but_the_namespace_end(&fake), "{lines:#?}");
 }
 
 #[test]
@@ -173,7 +162,6 @@ fn efivarfs_is_not_mounted_in_a_chroot_whose_sysfs_failed() {
         !lines.iter().any(|line| line.contains("efivar")),
         "{lines:#?}"
     );
-    assert!(!lines.contains(&format!("umount {MP}/sys")), "{lines:#?}");
     assert_eq!(said(&fake), notices(&[], true));
 }
 
@@ -200,7 +188,7 @@ fn the_host_s_efivarfs_is_read_only_again_before_the_shell_when_the_chroot_s_fai
     // Once, and not again at the end.
     let ro = host_efivarfs("remount,ro");
     assert_eq!(lines.iter().filter(|line| **line == ro).count(), 1);
-    assert_eq!(lines.last(), Some(&format!("umount -R {MP}")));
+    assert_eq!(lines.last().map(String::as_str), Some("/bin/sh"));
     assert!(!said(&fake).contains("efivarfs"));
 }
 
@@ -258,7 +246,6 @@ fn the_tmp_notice_is_said_only_when_tmp_is_mounted() {
         .respond(&format!("mount -B /tmp {MP}/tmp"), 32, "");
     open_on(&fake, "tank/ROOT/be").unwrap();
     assert_eq!(said(&fake), notices(&[], false));
-    assert!(!ran(&fake).contains(&format!("umount {MP}/tmp")));
 
     let fake = machine("off");
     open_on(&fake, "tank/ROOT/be").unwrap();
@@ -279,79 +266,15 @@ fn a_link_target_with_control_characters_is_escaped_in_the_refusal() {
 }
 
 #[test]
-fn a_link_the_shell_left_on_tmp_is_not_unmounted_through() {
-    let fake = machine("off");
-    shell_leaves_link(&fake, format!("{MP}/tmp"), "/proc");
-    open_on(&fake, "tank/ROOT/be").unwrap();
-    let lines = ran(&fake);
-    let shell = lines.iter().position(|line| line == "/bin/sh").unwrap();
-    assert_eq!(
-        lines[shell + 1..],
-        [
-            format!("umount {MP}/dev"),
-            format!("umount {MP}/sys"),
-            format!("umount {MP}/proc"),
-            format!("umount -R {MP}"),
-        ]
-    );
-}
-
-#[test]
-fn a_link_the_shell_left_on_the_way_to_resolv_conf_is_not_unmounted_through() {
-    let fake = named();
-    fake.files.file(format!("{MP}/etc/resolv.conf"), "");
-    shell_leaves_link(&fake, format!("{MP}/etc"), "/etc");
-    open_on(&fake, "tank/ROOT/be").unwrap();
-    let lines = ran(&fake);
-    assert!(lines.contains(&format!("mount -B /etc/resolv.conf {MP}/etc/resolv.conf")));
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.starts_with("umount") && line.contains("resolv")),
-        "{lines:#?}"
-    );
-    assert_eq!(lines.last(), Some(&format!("umount -R {MP}")));
-}
-
-#[test]
-fn a_link_the_shell_left_below_run_in_memory_is_not_unmounted_through() {
-    let fake = named();
-    fake.files.symlink(format!("{MP}/etc/resolv.conf"), STUB);
-    shell_leaves_link(&fake, format!("{MP}/run/systemd"), "/sys");
-    open_on(&fake, "tank/ROOT/be").unwrap();
-    let lines = ran(&fake);
-    assert!(lines.contains(&format!("mount -B /etc/resolv.conf {MP}{STUB}")));
-    assert!(!lines.contains(&format!("umount {MP}{STUB}")), "{lines:#?}");
-    let shell = lines.iter().position(|line| line == "/bin/sh").unwrap();
-    assert_eq!(
-        lines[lines.len() - 2..],
-        [format!("umount {MP}/run"), format!("umount -R {MP}")],
-        "{:#?}",
-        &lines[shell..]
-    );
-}
-
-#[test]
-fn a_guard_outside_the_root_or_with_dot_dot_is_left_never_unmounted_by_path() {
+fn a_mount_point_outside_the_root_or_with_dot_dot_is_refused() {
     let fake = FakeSystem::new();
-    fake.files.dir(format!("{MP}/proc"));
-    let mount = Mount::new(&fake.runner, &fake.files);
     let root = Path::new(MP);
-    for path in ["/etc".to_owned(), format!("{MP}/proc/../../etc")] {
-        let mounted = mount.bind(Path::new("/tmp"), Path::new(&path)).unwrap();
-        unmount_below(&fake.files, root, mounted);
-    }
-    // One below the root, with no link on its way, is unmounted by its
-    // path.
-    let mounted = mount.proc(&root.join("proc")).unwrap();
-    unmount_below(&fake.files, root, mounted);
-    let unmounted: Vec<String> = fake
-        .runner
-        .lines()
-        .into_iter()
-        .filter(|line| line.starts_with("umount"))
-        .collect();
-    assert_eq!(unmounted, [format!("umount {MP}/proc")]);
+    let outside = obstacle(&fake.files, root, Path::new("/etc"));
+    assert_eq!(outside.as_deref(), Some("/etc is not below the root"));
+    let climbing = format!("{MP}/proc/../../etc");
+    let why = obstacle(&fake.files, root, Path::new(&climbing));
+    assert_eq!(why, Some(format!("{climbing} is not below the root")));
+    assert_eq!(obstacle(&fake.files, root, &root.join("proc")), None);
 }
 
 #[test]
@@ -455,13 +378,16 @@ fn layout(places: &[Entry], efi_on: bool) -> FakeSystem {
 }
 
 proptest! {
-    /// No mount and no unmount of a chroot lands on a path that passes
-    /// through a link, as the tree is when its line runs; the root's
-    /// recursive unmount ends it. Its limits: the fakes model no mounts,
-    /// so it cannot see an overmount, propagation, or a linked prefix of
-    /// the root's own path (SB16d and the VM test cover those).
+    /// No mount of a chroot lands on a path that passes through a link, as
+    /// the tree is when its line runs, nor the unmount that undoes a bind
+    /// that could not be made read-only; and nothing is unmounted after the
+    /// shell: the end of the chroot's mount namespace takes every mount, so
+    /// a link the shell leaves leads no unmount anywhere. Its limits: the
+    /// fakes model no mounts, so it cannot see an overmount, propagation,
+    /// or a linked prefix of the root's own path (SB16d and the VM test
+    /// cover those).
     #[test]
-    fn no_mount_or_unmount_target_passes_through_a_link(
+    fn no_mount_target_passes_through_a_link(
         places in proptest::collection::vec(entry(), PLACES.len()),
         efi_on in any::<bool>(),
         failures in any::<u64>(),
@@ -497,8 +423,8 @@ proptest! {
         let wrong = wrong.lock().unwrap().clone();
         prop_assert_eq!(wrong, Vec::<String>::new());
         let lines = ran(&fake);
-        let last = lines.iter().rev().find(|line| line.starts_with("umount"));
-        let expected = format!("umount -R {MP}");
-        prop_assert_eq!(last, Some(&expected));
+        let shell = lines.iter().position(|line| line == "/bin/sh");
+        let after = shell.map_or(&lines[..], |shell| &lines[shell..]);
+        prop_assert!(!after.iter().any(|line| line.starts_with("umount")), "{:#?}", lines);
     }
 }

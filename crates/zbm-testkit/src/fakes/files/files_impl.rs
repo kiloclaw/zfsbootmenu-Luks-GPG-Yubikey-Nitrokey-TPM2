@@ -41,6 +41,18 @@ fn kmsg_records(written: &[u8]) -> Vec<u8> {
     records.into_bytes()
 }
 
+/// Records the unmount system call `call` of `target` on `files`, and how
+/// it ends: as with `UMOUNT_NOFOLLOW`, a link at `target` is no mount point
+/// (`InvalidInput`, the kernel's `EINVAL`).
+fn unmount_call(files: &FakeFiles, call: String, target: &Path) -> io::Result<()> {
+    let is_link = files.read_link(target).is_ok();
+    files.mount_call(call)?;
+    if is_link {
+        return Err(error(io::ErrorKind::InvalidInput, target));
+    }
+    Ok(())
+}
+
 impl Files for FakeFiles {
     fn shared(&self) -> Arc<dyn Files + Send + Sync> {
         Arc::new(self.clone())
@@ -57,11 +69,11 @@ impl Files for FakeFiles {
     }
 
     fn unmount(&self, target: &Path) -> io::Result<()> {
-        self.mount_call(format!("umount {}", target.display()))
+        unmount_call(self, format!("umount {}", target.display()), target)
     }
 
     fn detach(&self, target: &Path) -> io::Result<()> {
-        self.mount_call(format!("detach {}", target.display()))
+        unmount_call(self, format!("detach {}", target.display()), target)
     }
 
     fn read_prefix(&self, path: &Path, len: usize) -> io::Result<Vec<u8>> {

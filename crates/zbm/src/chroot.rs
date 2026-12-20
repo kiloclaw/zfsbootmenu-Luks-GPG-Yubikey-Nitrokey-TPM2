@@ -4,7 +4,8 @@
 //! PIN first, as `zbm lock shell` does ([`lock::ask_then`]), and a locked
 //! encryption root's key is loaded as a boot chosen in the menu loads it.
 //! It exits 0 once a shell ran, whatever the shell's status, and 1 when
-//! none could be opened, saying why on standard error. Without a
+//! none could be opened, or when it could not leave the chroot's mount
+//! namespace after the shell, saying why on standard error. Without a
 //! filesystem it does nothing and exits 0, as the legacy script did.
 //!
 //! The terminal's hang-up and interrupt, `SIGQUIT` and `SIGTERM` wait
@@ -118,7 +119,8 @@ fn no_terminal(error: &io::Error, io: &mut Io) -> i32 {
 /// Opens a shell in a chroot of `fs` on the console of `system`, with
 /// `settings`: once `authority` authorises it, asking for the PIN as
 /// `zbm lock shell` does. 0 once a shell ran, else 1, said on standard
-/// error when the chroot failed.
+/// error when the chroot failed, and when this thread is left in the
+/// chroot's mount namespace.
 fn open(
     system: &System<'_>,
     state: &State<'_>,
@@ -128,6 +130,13 @@ fn open(
     io: &mut Io,
 ) -> i32 {
     match lock::ask_then(system, state, authority, Open::Chroot(fs, settings)) {
+        Ok(_) if !system.processes.in_initial_mount_namespace() => {
+            let _ = writeln!(
+                io.stderr,
+                "zfs-chroot: unable to go back to ZFSBootMenu's mount namespace"
+            );
+            1
+        }
         Ok(status) => status,
         Err(error) => {
             say(&error, io);
