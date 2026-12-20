@@ -761,13 +761,13 @@ same commands. The menu also restores files from a snapshot, which the legacy me
   old paths. Every mount the Rust runtime makes of a dataset, not only the chroot's (the boot, the kernel search of an
   environment or a snapshot, a key source, the menu's changes), is refused where its path in ZFSBootMenu's state
   passes through a link or a mount point, `/zfsbootmenu` itself included, where another filesystem is mounted on the
-  path itself, or where `/proc/self/mountinfo` cannot be read. An error line says why, as
+  path itself, or where `/proc/thread-self/mountinfo` cannot be read. An error line says why, as
   `pool/a is not mounted: /zfsbootmenu/environments/pool is a link to /etc`, and each caller fails as when the dataset
   cannot be mounted: the boot opens the emergency shell and runs no `boot-sel.d` hook, the environment shows no
   kernels, the key source's key is asked for. The same dataset left mounted on its own path is mounted again over it,
   as before. The legacy `mount_zfs` and `find_be_kernels` of the hook library mount without this check until they run
   Rust code (SB14). In an addition to this change, when `umount -R` fails, the recursive unmount's fallback takes the
-  mount points at or below the path from `/proc/self/mountinfo`, comparing whole names, so it takes no other
+  mount points at or below the path from `/proc/thread-self/mountinfo`, comparing whole names, so it takes no other
   dataset's mount and finds a path with a space.
 - **Why:** a name chosen by whoever made the pool placed ZFSBootMenu's mounts and files over the image's. A link that
   root planted in the state, or a dataset whose `mountpoint` is `/zfsbootmenu` or a directory in it (mounted by

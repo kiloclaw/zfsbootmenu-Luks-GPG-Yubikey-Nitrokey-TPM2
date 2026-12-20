@@ -4,7 +4,8 @@
 //! [`System`]. Each fake records what the code did: the commands it ran
 //! ([`FakeRunner`]), the files it changed ([`FakeFiles`]), how long it slept
 //! ([`FakeClock`]), what it showed and read ([`FakeConsole`]), the signals it
-//! sent ([`FakeProcesses`]) and the kernels it loaded ([`FakeKernelLoader`]);
+//! sent and the namespaces it made ([`FakeProcesses`]) and the kernels it
+//! loaded ([`FakeKernelLoader`]);
 //! [`FakeEnvironment`] holds the variables the test sets.
 //! [`FakeSystem::assert_no_leak`] checks all of them for a secret.
 
@@ -27,7 +28,7 @@ pub use files::{FakeFiles, FileOperation};
 pub use hid::{FakeHid, FakeYubiKey, Respond};
 pub use kernel::{FakeKernelLoader, Loaded, Loads};
 pub use kernel_console::{FakeFonts, FakeModules};
-pub use processes::FakeProcesses;
+pub use processes::{FakeProcesses, NamespaceEvent};
 
 use zbm_platform::exec::Input;
 use zbm_platform::{Context, System};
@@ -39,7 +40,8 @@ pub struct FakeSystem {
     /// External programs.
     pub runner: FakeRunner,
     /// Files: an empty root, `/dev/kmsg`, an empty
-    /// `/proc/self/mountinfo` (nothing mounted), and nothing else.
+    /// `/proc/thread-self/mountinfo` (nothing mounted), the directory
+    /// `/proc/self`, and nothing else.
     pub files: FakeFiles,
     /// The clock, shared with the console.
     pub clock: FakeClock,
@@ -79,7 +81,9 @@ impl FakeSystem {
         files.device("/dev/kmsg");
         // Code that mounts reads the table first, and refuses where it
         // cannot (SB19).
-        files.file("/proc/self/mountinfo", "");
+        files.file("/proc/thread-self/mountinfo", "");
+        // The process's own directory, where it writes its OOM score.
+        files.dir("/proc/self");
         FakeSystem {
             runner: FakeRunner::new(),
             files,

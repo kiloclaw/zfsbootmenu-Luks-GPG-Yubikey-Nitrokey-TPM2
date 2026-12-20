@@ -28,10 +28,12 @@ use std::time::Duration;
 use crate::secret::Secret;
 pub use zbm_sys::Signal;
 
+use self::confined::{Confined, spawn};
 use self::streams::{Stdout, communicate};
 use self::supervise::Supervisor;
 use crate::event::CancelToken;
 
+mod confined;
 mod output;
 mod streams;
 mod supervise;
@@ -95,6 +97,7 @@ pub struct Command {
     cancel: Option<CancelToken>,
     output_limit: Option<usize>,
     root: Option<PathBuf>,
+    confined: Option<Box<Confined>>,
 }
 
 /// How many bytes of a command's standard output, and of its standard
@@ -124,6 +127,7 @@ impl Command {
             cancel: None,
             output_limit: None,
             root: None,
+            confined: None,
         }
     }
 
@@ -400,7 +404,7 @@ const TEXT_FILE_BUSY: i32 = 26;
 /// Starts a process, retrying for a moment when the program is busy: a program
 /// written just before it runs can still be open in a child that another thread
 /// is starting.
-fn spawn(process: &mut std::process::Command) -> io::Result<std::process::Child> {
+fn spawn_here(process: &mut std::process::Command) -> io::Result<std::process::Child> {
     let mut attempts = 0;
     loop {
         match process.spawn() {
@@ -458,6 +462,8 @@ fn process(
             zbm_sys::Session::Inherit
         },
         root: command.root.as_deref().map(root_path).transpose()?,
+        parent_death_signal: command.get_parent_death_signal(),
+        drop_capabilities: command.get_drop_capabilities(),
     };
     zbm_sys::prepare_child(&mut process, &setup);
     process.stdin(match command.stdin {
@@ -490,10 +496,18 @@ impl Runner for SystemRunner {
     }
 }
 
+/// Starts `command` with this process's streams, and leaves it running:
+/// for a process that outlives any run, such as a namespace's process 1.
+/// Its captured streams are pipes nobody reads.
+pub(crate) fn start(command: &Command) -> io::Result<std::process::Child> {
+    let (mut process, _merged) = process(command, Inherited::default())?;
+    spawn(&mut process, command)
+}
+
 /// Runs `command`, its inherited streams `inherited`.
 fn run_on(command: &Command, inherited: Inherited<'_>) -> io::Result<Output> {
     let (mut process, merged) = process(command, inherited)?;
-    let spawned = spawn(&mut process);
+    let spawned = spawn(&mut process, command);
     // The child has its copies of the merged pipe's write end: this
     // process's must close, or reading the pipe would never end.
     drop(process);

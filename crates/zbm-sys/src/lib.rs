@@ -14,8 +14,9 @@
 //! it is sound: signal dispositions, the signal mask and `signalfd`, the
 //! terminal and input device `ioctl`s (through `rustix`'s typed `ioctl`),
 //! memory mappings, `memfd_secret`, `explicit_bzero`, a child's set-up
-//! between `fork` and `exec`, the unwinder, and what a process gives up
-//! ([`sandbox`]: the seccomp filter, landlock, the user of every thread).
+//! between `fork` and `exec`, the unwinder, what a process gives up
+//! ([`sandbox`]: the seccomp filter, landlock, the user of every thread),
+//! and a thread's own namespaces ([`namespace`]: `unshare`).
 //! It is the only crate in the workspace that may contain `unsafe` code.
 
 #![allow(unsafe_code)]
@@ -27,6 +28,7 @@ pub mod hidraw;
 pub mod kexec;
 pub mod memory;
 pub mod module;
+pub mod namespace;
 mod process;
 pub mod sandbox;
 pub mod signals;

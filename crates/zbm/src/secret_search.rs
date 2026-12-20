@@ -323,7 +323,7 @@ pub fn run(args: &[&str], io: &mut Io) -> i32 {
         &secrets,
         &mut findings,
     );
-    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    let mounts = std::fs::read_to_string("/proc/thread-self/mounts").unwrap_or_default();
     for point in memory_mounts(&mounts) {
         search_files(&point, &secrets, &mut findings);
     }

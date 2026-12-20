@@ -272,6 +272,49 @@ fn a_command_keeps_its_root_and_shows_as_before() {
 }
 
 #[test]
+fn a_command_keeps_its_namespace_capabilities_and_death_signal() {
+    let plain = Command::new("sh");
+    assert_eq!(plain.get_pid_namespace(), None);
+    assert_eq!(plain.get_drop_capabilities(), 0);
+    assert_eq!(plain.get_parent_death_signal(), None);
+    // Nothing given up is nothing set.
+    assert_eq!(plain.clone().drop_capabilities(0), plain);
+    let (reader, _writer) = io::pipe().unwrap();
+    let space = crate::process::PidSpace::from(std::os::fd::OwnedFd::from(reader));
+    let set = plain
+        .clone()
+        .pid_namespace(space.clone())
+        .drop_capabilities(1 << 21)
+        .drop_capabilities(1 << 2)
+        .parent_death_signal(Signal::Kill);
+    assert_eq!(set.get_pid_namespace(), Some(&space));
+    assert_eq!(set.get_drop_capabilities(), (1 << 21) | (1 << 2));
+    assert_eq!(set.get_parent_death_signal(), Some(Signal::Kill));
+    assert_eq!(set.display(), plain.display());
+    assert_ne!(set, plain);
+}
+
+#[test]
+fn a_command_gives_up_the_capabilities_it_is_told_to() {
+    let mask = |command: Command, key: &str| {
+        let output = SystemRunner.run(&command.args([key, "/proc/self/status"]))?;
+        let text = output.stdout_text();
+        Ok::<u64, io::Error>(
+            u64::from_str_radix(text.trim().trim_start_matches(key).trim(), 16).unwrap(),
+        )
+    };
+    let own = mask(Command::new("grep"), "CapEff:").unwrap();
+    let admin = 1 << 21;
+    let dropped = mask(Command::new("grep").drop_capabilities(admin), "CapBnd:");
+    // `CAP_SETPCAP`, which dropping from the bounding set needs.
+    if own & (1 << 8) == 0 {
+        assert_eq!(dropped.unwrap_err().raw_os_error(), Some(1)); // EPERM
+    } else {
+        assert_eq!(dropped.unwrap() & admin, 0);
+    }
+}
+
+#[test]
 fn a_command_with_a_root_runs_in_that_root_s_top_directory() {
     match SystemRunner.run(&Command::new("pwd").root("/")) {
         Ok(output) => assert_eq!(output.stdout_text(), "/\n"),

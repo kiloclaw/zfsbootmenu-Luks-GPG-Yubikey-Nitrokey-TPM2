@@ -47,6 +47,15 @@ pub struct ChildSetup {
     /// directory that root's `/`; made before `fork`, so that the child
     /// allocates nothing for it.
     pub root: Option<CString>,
+    /// The signal it gets when the thread that started it ends
+    /// (`PR_SET_PDEATHSIG`), set before anything else.
+    pub parent_death_signal: Option<Signal>,
+    /// The capabilities it gives up, as a mask of their numbers' bits:
+    /// they leave its bounding set, then its effective, permitted and
+    /// inheritable sets, and its ambient set is emptied. That is done
+    /// after the root is entered, which needs `CAP_SYS_CHROOT`; dropping
+    /// from the bounding set needs `CAP_SETPCAP`. 0 gives up nothing.
+    pub drop_capabilities: u64,
 }
 
 /// Has the program that `process` starts set up as `setup` says, with no
@@ -57,7 +66,7 @@ pub struct ChildSetup {
 pub fn prepare_child(process: &mut std::process::Command, setup: &ChildSetup) {
     use std::os::unix::process::CommandExt;
     let unblock = super::signals::is_blocking_any();
-    if *setup == ChildSetup::default() && !unblock {
+    if !needs_pre_exec(setup, unblock) {
         return;
     }
     let numbers: Vec<c_int> = setup
@@ -67,7 +76,16 @@ pub fn prepare_child(process: &mut std::process::Command, setup: &ChildSetup) {
         .collect();
     let session = setup.session;
     let root = setup.root.clone();
+    let death = setup
+        .parent_death_signal
+        .and_then(|signal| rustix::process::Signal::from_named_raw(signal.number()));
+    let dropped = setup.drop_capabilities;
     let prepare = move || {
+        // Only when asked for: a child of a confined process may not be
+        // allowed this `prctl`.
+        if death.is_some() {
+            rustix::process::set_parent_process_death_signal(death)?;
+        }
         if unblock && super::signals::unblock_all() != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -78,32 +96,48 @@ pub fn prepare_child(process: &mut std::process::Command, setup: &ChildSetup) {
                 return Err(io::Error::last_os_error());
             }
         }
-        if session != Session::Inherit {
-            setsid()?;
-        }
-        if session == Session::NewOnTerminal {
-            // 1: taken from another session that has it, as `setsid -c`
-            // does.
-            // SAFETY: `TIOCSCTTY` takes its argument by value; the kernel
-            // reads nothing from this process's memory.
-            unsafe {
-                ioctl(
-                    rustix::stdio::stdin(),
-                    IntegerSetter::<TIOCSCTTY>::new_usize(1),
-                )
-            }?;
-        }
+        start_session(session)?;
         root.as_deref().map(enter).transpose()?;
-        Ok(())
+        drop_capabilities(dropped)
     };
     // SAFETY: the closure runs between `fork` and `exec`, where only
     // async-signal-safe functions may be called: it calls
-    // `pthread_sigmask`, `signal`, and the `setsid`, `ioctl`, `chroot` and
-    // `chdir` system calls, reads `errno`, and allocates nothing: the
-    // root's path was made before `fork`.
+    // `pthread_sigmask`, `signal`, and the `prctl`, `setsid`, `ioctl`,
+    // `chroot`, `chdir`, `capget` and `capset` system calls, reads
+    // `errno`, and allocates nothing: the root's path, the signal and the
+    // mask were made before `fork`, and the capability sets are read onto
+    // the stack.
     unsafe {
         process.pre_exec(prepare);
     }
+}
+
+/// Whether a child set up as `setup` needs anything done between `fork`
+/// and `exec`, with the signals unblocked when `unblock` holds; a child
+/// that needs nothing is started without a `pre_exec` closure, which lets
+/// the standard library start it with `posix_spawn`.
+fn needs_pre_exec(setup: &ChildSetup, unblock: bool) -> bool {
+    *setup != ChildSetup::default() || unblock
+}
+
+/// Starts the session `session` says, in the calling process; nothing for
+/// [`Session::Inherit`]. Allocates nothing.
+fn start_session(session: Session) -> io::Result<()> {
+    if session != Session::Inherit {
+        setsid()?;
+    }
+    if session == Session::NewOnTerminal {
+        // 1: taken from another session that has it, as `setsid -c` does.
+        // SAFETY: `TIOCSCTTY` takes its argument by value; the kernel reads
+        // nothing from this process's memory.
+        unsafe {
+            ioctl(
+                rustix::stdio::stdin(),
+                IntegerSetter::<TIOCSCTTY>::new_usize(1),
+            )
+        }?;
+    }
+    Ok(())
 }
 
 /// Makes `root` the root directory of this process (`chroot`), and its
@@ -111,6 +145,34 @@ pub fn prepare_child(process: &mut std::process::Command, setup: &ChildSetup) {
 /// leave a way out of it. Allocates nothing.
 fn enter(root: &CStr) -> io::Result<()> {
     Ok(rustix::process::chroot(root).and_then(|()| rustix::process::chdir(c"/"))?)
+}
+
+/// Gives up the capabilities whose bits `mask` holds, in the calling
+/// thread: from the bounding set first, which needs `CAP_SETPCAP`, then
+/// from the effective, permitted and inheritable sets; the ambient set is
+/// emptied. Nothing changes for a mask of 0. Allocates nothing.
+fn drop_capabilities(mask: u64) -> io::Result<()> {
+    use rustix::thread::{CapabilitySet, CapabilitySets};
+    if mask == 0 {
+        return Ok(());
+    }
+    for number in (0..u64::BITS).filter(|number| mask & (1 << number) != 0) {
+        rustix::thread::remove_capability_from_bounding_set(CapabilitySet::from_bits_retain(
+            1 << number,
+        ))?;
+    }
+    let sets = rustix::thread::capabilities(None)?;
+    let kept = !CapabilitySet::from_bits_retain(mask);
+    rustix::thread::set_capabilities(
+        None,
+        CapabilitySets {
+            effective: sets.effective & kept,
+            permitted: sets.permitted & kept,
+            inheritable: sets.inheritable & kept,
+        },
+    )?;
+    rustix::thread::clear_ambient_capability_set()?;
+    Ok(())
 }
 
 /// Has the program that `process` starts keep `fd`, a copy of a
@@ -279,178 +341,4 @@ pub fn take_terminal(fd: impl AsFd) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "zbm-sys is tested against the kernel itself: real programs, files and time"
-)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
-mod tests {
-    use std::process::Command;
-    use std::time::{Duration, Instant};
-
-    use super::*;
-    use crate::tests::PROCESSES;
-
-    #[test]
-    #[allow(
-        clippy::zombie_processes,
-        reason = "wait_any collects the child, which is what the test checks"
-    )]
-    fn waiting_for_any_child() {
-        let _guard = PROCESSES.lock().unwrap();
-        let child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
-        let ended = wait_any().unwrap().unwrap();
-        assert_eq!(ended.pid, child.id());
-        assert_eq!((ended.status >> 8) & 0xff, 3);
-        assert_eq!(wait_any().unwrap(), None);
-    }
-
-    #[test]
-    #[allow(
-        clippy::zombie_processes,
-        reason = "try_wait collects the child, which is what the test checks"
-    )]
-    fn waiting_for_one_child_without_blocking() {
-        let _guard = PROCESSES.lock().unwrap();
-        let child = Command::new("sh").args(["-c", "exit 4"]).spawn().unwrap();
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = try_wait(child.id()).unwrap() {
-                break status;
-            }
-            assert!(start.elapsed() < Duration::from_secs(10));
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!((status >> 8) & 0xff, 4);
-        // Collected: no longer a child.
-        assert!(try_wait(child.id()).is_err());
-        assert!(try_wait(0).is_err());
-
-        let mut running = Command::new("sleep").arg("5").spawn().unwrap();
-        assert_eq!(try_wait(running.id()).unwrap(), None);
-        running.kill().unwrap();
-        running.wait().unwrap();
-    }
-
-    #[test]
-    #[allow(
-        clippy::zombie_processes,
-        reason = "reap collects the child, which is what the test checks"
-    )]
-    fn any_child_that_ended_is_reaped_without_waiting() {
-        let _guard = PROCESSES.lock().unwrap();
-        assert_eq!(reap().unwrap(), None);
-        let child = Command::new("sh").args(["-c", "exit 5"]).spawn().unwrap();
-        let start = Instant::now();
-        let ended = loop {
-            if let Some(ended) = reap().unwrap() {
-                break ended;
-            }
-            assert!(start.elapsed() < Duration::from_secs(10));
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(ended.pid, child.id());
-        assert_eq!((ended.status >> 8) & 0xff, 5);
-        assert_eq!(reap().unwrap(), None);
-    }
-    /// The process and session IDs in `/proc/self/stat` of the program that
-    /// `setup` prepares: `cat`, which prints its own.
-    fn ids(setup: &ChildSetup) -> std::io::Result<(u32, u32)> {
-        let mut command = Command::new("cat");
-        command.arg("/proc/self/stat");
-        prepare_child(&mut command, setup);
-        let output = command.output()?;
-        let stat = String::from_utf8(output.stdout).unwrap();
-        // The name in parentheses may hold spaces; the fields after it are
-        // the state, the parent, the group and the session.
-        let (pid, rest) = stat.split_once(" (").unwrap();
-        let fields: Vec<&str> = rest.rsplit_once(") ").unwrap().1.split(' ').collect();
-        Ok((pid.parse().unwrap(), fields[3].parse().unwrap()))
-    }
-
-    #[test]
-    fn a_child_starts_a_session_of_its_own_when_asked() {
-        let _guard = PROCESSES.lock().unwrap();
-        let (pid, session) = ids(&ChildSetup::default()).unwrap();
-        assert_ne!(pid, session);
-        let new = ChildSetup {
-            session: Session::New,
-            ..ChildSetup::default()
-        };
-        let (pid, session) = ids(&new).unwrap();
-        assert_eq!(pid, session);
-        // Without a terminal as standard input, there is none to control.
-        let on_terminal = ChildSetup {
-            session: Session::NewOnTerminal,
-            ..ChildSetup::default()
-        };
-        let mut command = Command::new("true");
-        command.stdin(std::process::Stdio::null());
-        prepare_child(&mut command, &on_terminal);
-        let error = command.status().unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(25), "{error}"); // ENOTTY
-    }
-
-    #[test]
-    fn a_child_with_a_root_that_does_not_exist_fails_to_start() {
-        let _guard = PROCESSES.lock().unwrap();
-        let setup = ChildSetup {
-            root: Some(c"/nonexistent/zbm-root".to_owned()),
-            ..ChildSetup::default()
-        };
-        let mut command = Command::new("true");
-        prepare_child(&mut command, &setup);
-        let error = command.status().unwrap_err();
-        // ENOENT for a user too: the path is looked up before the right
-        // to change roots is checked.
-        assert_eq!(error.raw_os_error(), Some(2), "{error}");
-        // Here, in the test's own process, it changes nothing.
-        let before = std::env::current_dir().unwrap();
-        let error = enter(c"/nonexistent/zbm-root").unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(2), "{error}");
-        assert_eq!(std::env::current_dir().unwrap(), before);
-    }
-
-    #[test]
-    fn a_child_with_a_root_starts_in_that_root_s_top_directory() {
-        let _guard = PROCESSES.lock().unwrap();
-        let setup = ChildSetup {
-            root: Some(c"/".to_owned()),
-            ..ChildSetup::default()
-        };
-        let mut command = Command::new("pwd");
-        command.current_dir(env!("CARGO_MANIFEST_DIR"));
-        prepare_child(&mut command, &setup);
-        match command.output() {
-            Ok(output) => assert_eq!(output.stdout, b"/\n"),
-            // A user may not change roots.
-            Err(error) => assert_eq!(error.raw_os_error(), Some(1), "{error}"),
-        }
-    }
-
-    #[test]
-    fn a_descriptor_passed_reaches_that_child_alone() {
-        // A test that reaps any child must not collect this one.
-        let _guard = PROCESSES.lock().unwrap();
-        let file = std::fs::File::open("/dev/null").unwrap();
-        let is_open_in_child = |pass: bool| {
-            let mut command = std::process::Command::new("/bin/sh");
-            let number = if pass {
-                pass_fd(&mut command, file.as_fd().try_clone_to_owned().unwrap())
-            } else {
-                file.as_raw_fd()
-            };
-            let test = format!("[ -e /proc/self/fd/{number} ]");
-            command.args(["-c", &test]).status().unwrap().success()
-        };
-        assert!(is_open_in_child(true));
-        assert!(!is_open_in_child(false));
-    }
-
-    #[test]
-    fn only_a_terminal_can_be_taken_back() {
-        let file = std::fs::File::open("/dev/null").unwrap();
-        let error = take_terminal(&file).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(25), "{error}"); // ENOTTY
-    }
-}
+mod tests;

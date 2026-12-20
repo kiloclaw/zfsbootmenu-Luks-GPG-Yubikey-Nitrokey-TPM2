@@ -341,6 +341,21 @@ pub trait Files: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Detaches the mount on `target` with the `umount2(2)` system call
+    /// (`MNT_DETACH`): it is gone from the calling thread's mount namespace
+    /// at once, and its filesystem stays until nothing uses it. A last
+    /// name of `target` that is a symbolic link is not followed
+    /// (`UMOUNT_NOFOLLOW`). Only the real files do; the others refuse, and
+    /// no program does it instead.
+    ///
+    /// # Errors
+    ///
+    /// The error of the system call; `Unsupported` where there is none.
+    fn detach(&self, target: &Path) -> io::Result<()> {
+        let _ = target;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// The columns and rows of the terminal device at `path`, as `stty -F
     /// PATH size` reads them.
     ///
@@ -386,6 +401,12 @@ impl Files for RealFiles {
 
     fn unmount(&self, target: &Path) -> io::Result<()> {
         rustix::mount::unmount(target, rustix::mount::UnmountFlags::empty())?;
+        Ok(())
+    }
+
+    fn detach(&self, target: &Path) -> io::Result<()> {
+        use rustix::mount::UnmountFlags;
+        rustix::mount::unmount(target, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW)?;
         Ok(())
     }
 

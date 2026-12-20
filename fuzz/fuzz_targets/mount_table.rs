@@ -1,4 +1,4 @@
-//! The kernel's table of mounts (`/proc/self/mountinfo`), whose mount
+//! The kernel's table of mounts (`/proc/thread-self/mountinfo`), whose mount
 //! points and sources hold the names that whoever made a pool chooses (A3,
 //! inputs I3 and I5 of docs/dev/threat-model.md), and the mounts that a
 //! chroot's code makes. Reading it may not panic or hang, and whether one

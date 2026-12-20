@@ -37,8 +37,8 @@ use crate::{Io, USAGE};
 /// initramfs copies it there from `/.extra`.
 pub const LOG: &str = "/run/log/zfsbootmenu/tpm-measure.json";
 
-/// The mount table.
-const MOUNTS: &str = "/proc/self/mounts";
+/// The mount table, the calling thread's.
+const MOUNTS: &str = "/proc/thread-self/mounts";
 
 /// The usage text.
 const USAGE_TEXT: &str = crate::table::MEASURE.usage;

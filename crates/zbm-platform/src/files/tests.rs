@@ -183,8 +183,47 @@ fn the_mount_system_calls_report_their_errors() {
             .is_err()
     );
     assert!(RealFiles.unmount(missing).is_err());
+    assert!(RealFiles.detach(missing).is_err());
     let nul = Path::new("/nonexistent/a\0b");
     assert!(RealFiles.mount_zfs("tank", nul, true).is_err());
+}
+
+#[test]
+fn a_mount_is_detached_by_its_path_and_not_through_a_link() {
+    let dir = TempDir::new("zbm-files");
+    let point = dir.join("point");
+    std::fs::create_dir(&point).unwrap();
+    std::os::unix::fs::symlink(&point, dir.join("link")).unwrap();
+    let listed = |path: &Path| {
+        let table = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+        table.contains(&format!(" {} ", path.display()))
+    };
+    let thread = std::thread::spawn(move || {
+        // In a mount namespace of the thread's own, so that nothing else
+        // sees the mount.
+        let namespace = match zbm_sys::namespace::MountNamespace::private() {
+            Ok(namespace) => namespace,
+            // Without `CAP_SYS_ADMIN`.
+            Err(error) => {
+                return assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            }
+        };
+        let mounted = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&point)
+            .status()
+            .unwrap();
+        assert!(mounted.success());
+        assert!(listed(&point));
+        // `EINVAL`: the link itself is no mount point.
+        let error = RealFiles.detach(&dir.join("link")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(22), "{error}");
+        assert!(listed(&point));
+        RealFiles.detach(&point).unwrap();
+        assert!(!listed(&point));
+        namespace.end().unwrap();
+    });
+    thread.join().unwrap();
 }
 
 #[test]

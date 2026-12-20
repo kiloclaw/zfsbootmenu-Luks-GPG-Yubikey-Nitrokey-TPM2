@@ -45,7 +45,7 @@ fn machine() -> FakeSystem {
          /dev/vdb1 c12a7328-f81f-11d2-ba4b-00a0c93ec93b\n",
     );
     fake.files.file(
-        "/proc/self/mounts",
+        "/proc/thread-self/mounts",
         "proc /proc proc rw 0 0\n/dev/vda1 /mnt/vda1 vfat rw 0 0\n",
     );
     fake

@@ -60,6 +60,10 @@ impl Files for FakeFiles {
         self.mount_call(format!("umount {}", target.display()))
     }
 
+    fn detach(&self, target: &Path) -> io::Result<()> {
+        self.mount_call(format!("detach {}", target.display()))
+    }
+
     fn read_prefix(&self, path: &Path, len: usize) -> io::Result<Vec<u8>> {
         let mut data = self.read(path)?;
         data.truncate(len);

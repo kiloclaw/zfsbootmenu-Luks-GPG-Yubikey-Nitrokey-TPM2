@@ -14,8 +14,8 @@ use zbm_tools::mount::Mount;
 use zbm_types::DevicePath;
 use zbm_zfs::mounts::MountTable;
 
-/// The kernel's table of this process's mounts.
-const MOUNTS: &str = "/proc/self/mounts";
+/// The kernel's table of the calling thread's mounts.
+const MOUNTS: &str = "/proc/thread-self/mounts";
 
 /// Why a partition was not mounted.
 #[derive(Debug, thiserror::Error)]

@@ -5,8 +5,11 @@
 //! a pool chooses, so an odd line is skipped, never a panic. Nothing here
 //! reads a file or runs a program.
 
-/// The kernel's table of this process's mounts.
-pub const MOUNTINFO: &str = "/proc/self/mountinfo";
+/// The kernel's table of the calling thread's mounts. It is the thread's
+/// and not the process's (`/proc/self`, which names the thread group's
+/// leader), because a thread can be in a mount namespace of its own while
+/// the others are not.
+pub const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
 
 /// A line of the kernel's table of mounts, with the kernel's octal escapes
 /// read back.

@@ -386,6 +386,84 @@ fn processes_record_signals() {
 }
 
 #[test]
+fn processes_record_namespaces() {
+    let processes = FakeProcesses::default();
+    let runner = FakeRunner::new();
+    let watched = processes.clone();
+    runner.on(move |_| {
+        assert!(watched.in_namespace());
+        None
+    });
+    processes.probe_namespaces(true).unwrap();
+    assert!(!processes.in_namespace());
+    let init = Command::new("zbm").arg("chroot-init");
+    let mut namespace = processes.mount_namespace().unwrap();
+    let space = namespace.pid_namespace(&init).unwrap();
+    // A second process 1, or one in a namespace already, is refused, as
+    // the real one refuses it.
+    for init in [init.clone(), init.clone().pid_namespace(space.clone())] {
+        let error = namespace.pid_namespace(&init).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    runner
+        .run(&Command::new("sh").pid_namespace(space))
+        .unwrap();
+    namespace.end().unwrap();
+    assert!(!processes.in_namespace());
+    // Dropped, a namespace ends too.
+    drop(processes.mount_namespace().unwrap());
+    assert_eq!(
+        processes.namespace_events(),
+        [
+            NamespaceEvent::Probed(true),
+            NamespaceEvent::Entered,
+            NamespaceEvent::PidSpace(Box::new(init.clone())),
+            NamespaceEvent::Ended,
+            NamespaceEvent::Entered,
+            NamespaceEvent::Ended,
+        ]
+    );
+
+    let mut open = processes.mount_namespace().unwrap();
+    processes.fail_namespaces();
+    for refused in [
+        processes.probe_namespaces(false).unwrap_err(),
+        processes.mount_namespace().map(|_| ()).unwrap_err(),
+        open.pid_namespace(&init).map(|_| ()).unwrap_err(),
+    ] {
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    }
+    drop(open);
+    let events = processes.namespace_events();
+    assert_eq!(
+        events[6..],
+        [NamespaceEvent::Entered, NamespaceEvent::Ended]
+    );
+}
+
+#[test]
+fn a_namespace_that_cannot_end_strands_the_thread() {
+    let processes = FakeProcesses::default();
+    assert!(processes.in_initial_mount_namespace());
+    processes.fail_namespace_end();
+    let error = processes.mount_namespace().unwrap().end().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert!(processes.in_namespace());
+    assert!(!processes.in_initial_mount_namespace());
+    // Only that end fails; the thread stays stranded.
+    drop(processes.mount_namespace().unwrap());
+    assert!(!processes.in_initial_mount_namespace());
+    assert_eq!(
+        processes.namespace_events(),
+        [
+            NamespaceEvent::Entered,
+            NamespaceEvent::Entered,
+            NamespaceEvent::Ended
+        ]
+    );
+}
+
+#[test]
 fn the_system_lends_its_fakes() {
     let fake = FakeSystem::new();
     let system = fake.system();

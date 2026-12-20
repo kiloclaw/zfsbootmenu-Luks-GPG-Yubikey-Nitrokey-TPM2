@@ -368,7 +368,7 @@ fn a_snapshot_and_a_read_only_pool_are_mounted_read_only() {
 fn efi(fake: &FakeSystem) {
     fake.files.dir("/sys/firmware/efi");
     fake.files.file(
-        "/proc/self/mounts",
+        "/proc/thread-self/mounts",
         "efivarfs /sys/firmware/efi/efivars efivarfs ro 0 0\n",
     );
 }

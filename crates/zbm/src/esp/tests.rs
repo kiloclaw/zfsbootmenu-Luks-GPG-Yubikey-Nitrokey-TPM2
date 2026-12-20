@@ -28,7 +28,7 @@ fn machine() -> FakeSystem {
     let fake = FakeSystem::new();
     fake.files
         .file("/etc/zfsbootmenu.conf", "export loglevel=\"4\"\n")
-        .file("/proc/self/mounts", "proc /proc proc rw 0 0\n")
+        .file("/proc/thread-self/mounts", "proc /proc proc rw 0 0\n")
         .dir("/dev")
         .block_device("/dev/vdb");
     fake

@@ -15,7 +15,7 @@ pub struct MountEntry {
     pub rest: String,
 }
 
-/// The mount table, as `/proc/self/mounts` lists it.
+/// The mount table, as `/proc/thread-self/mounts` lists it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MountTable {
     entries: Vec<MountEntry>,
@@ -52,7 +52,7 @@ impl MountTable {
         MountTable { entries }
     }
 
-    /// Reads a mount table file, such as `/proc/self/mounts`.
+    /// Reads a mount table file, such as `/proc/thread-self/mounts`.
     ///
     /// # Errors
     ///

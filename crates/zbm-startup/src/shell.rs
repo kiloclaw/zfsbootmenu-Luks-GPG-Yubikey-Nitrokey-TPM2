@@ -167,7 +167,7 @@ impl Recovery for Shell<'_, '_> {
 
         let mounts = system
             .files
-            .read_to_string(Path::new("/proc/self/mounts"))
+            .read_to_string(Path::new("/proc/thread-self/mounts"))
             .unwrap_or_default();
         for line in mounts.lines() {
             let mut fields = line.split_whitespace();

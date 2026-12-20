@@ -526,7 +526,7 @@ fn efivarfs_is_mounted_or_remounted() {
     let fake2 = FakeSystem::new();
     let _log_fake2 = fake_log(&fake2);
     fake2.files.dir("/sys/firmware/efi/efivars").file(
-        "/proc/self/mounts",
+        "/proc/thread-self/mounts",
         "proc /proc proc rw 0 0\nefivarfs /sys/firmware/efi/efivars efivarfs ro 0 0\n",
     );
     mount_efivarfs(&fake2.context(), "rw");

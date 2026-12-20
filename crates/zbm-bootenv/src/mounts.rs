@@ -227,11 +227,15 @@ pub fn recursive_umount(context: &Context<'_>, mountpoint: &Path) -> Result<(), 
     }
 }
 
-/// Whether something is mounted on `path`, as the kernel's table of this
-/// process's mounts says; the images have no `mountpoint` program.
+/// The kernel's table of the calling thread's mounts, in the format of
+/// `/etc/fstab`.
+const MOUNTS: &str = "/proc/thread-self/mounts";
+
+/// Whether something is mounted on `path`, as the kernel's table of the
+/// calling thread's mounts says; the images have no `mountpoint` program.
 pub fn is_mount_point(files: &dyn Files, path: &str) -> bool {
     files
-        .read_to_string(Path::new("/proc/self/mounts"))
+        .read_to_string(Path::new(MOUNTS))
         .unwrap_or_default()
         .lines()
         .any(|line| line.split_whitespace().nth(1) == Some(path))

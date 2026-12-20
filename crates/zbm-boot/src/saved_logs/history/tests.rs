@@ -183,7 +183,7 @@ fn a_mount_that_failed_but_mounted_is_unmounted() {
         if command.display() != MOUNT {
             return None;
         }
-        files.file("/proc/self/mounts", LEFT);
+        files.file("/proc/thread-self/mounts", LEFT);
         Some(Ok(Output::new(Status::exited(137), Vec::new())))
     });
 
@@ -275,7 +275,7 @@ fn the_read_and_the_save_use_their_own_mount_points() {
 fn a_mount_an_earlier_read_left_is_unmounted_before_the_read() {
     let fake = machine();
     let keep = FakeRunner::new();
-    fake.files.file("/proc/self/mounts", LEFT);
+    fake.files.file("/proc/thread-self/mounts", LEFT);
     saved(&fake, "2026-10-23T08-00-00Z", &["kernel.log"]);
 
     let read = history(&fake.context(), &Destination::Esp, &keep).unwrap();
@@ -290,7 +290,7 @@ fn a_mount_left_that_stays_stops_the_read() {
     let fake = machine();
     let keep = FakeRunner::new();
     keep.respond("umount /run/zbm-saved-logs-read", 32, "");
-    fake.files.file("/proc/self/mounts", LEFT);
+    fake.files.file("/proc/thread-self/mounts", LEFT);
 
     let error = history(&fake.context(), &Destination::Esp, &keep).unwrap_err();
 
@@ -301,7 +301,7 @@ fn a_mount_left_that_stays_stops_the_read() {
 #[test]
 fn a_save_unmounts_the_read_only_mount_a_read_left() {
     let fake = machine();
-    fake.files.file("/proc/self/mounts", LEFT);
+    fake.files.file("/proc/thread-self/mounts", LEFT);
 
     let _ = list(&fake.context(), &Destination::Esp).unwrap();
 

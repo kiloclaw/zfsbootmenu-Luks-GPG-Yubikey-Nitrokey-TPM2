@@ -156,7 +156,8 @@ impl FakeFiles {
 
     /// Makes the mount system calls
     /// ([`Files::mount_zfs`](zbm_platform::Files::mount_zfs),
-    /// [`Files::unmount`](zbm_platform::Files::unmount)), which succeed
+    /// [`Files::unmount`](zbm_platform::Files::unmount),
+    /// [`Files::detach`](zbm_platform::Files::detach)), which succeed
     /// when `succeed` holds and fail with `PermissionDenied` otherwise; by
     /// default they are not made.
     pub fn mount_calls(&self, succeed: bool) -> &FakeFiles {
@@ -178,7 +179,7 @@ impl FakeFiles {
     }
 
     /// The mount system calls made, `mount SOURCE TARGET` (with ` ro` when
-    /// read-only) or `umount TARGET`.
+    /// read-only), `umount TARGET` or `detach TARGET`.
     pub fn mounts_made(&self) -> Vec<String> {
         lock(&self.mounts_made).clone()
     }
